@@ -1480,6 +1480,7 @@ async function runSprint15_9PostgresChecks(freshPool: import('pg').Pool): Promis
   ]);
   assert.equal(verRace.filter((r) => r.status === 'fulfilled').length, 1, 'Strictly one concurrent verification may clear liability.');
   assert.equal(verRace.filter((r) => r.status === 'rejected').length, 1, 'Second concurrent verifier must hit REMITTANCE_ALREADY_VERIFIED.');
+  const winningVerifierUserId = verRace[0].status === 'fulfilled' ? verifier1UserId : verifier2UserId;
 
   const postCol = (
     await freshPool.query(`SELECT status, cleared_amount FROM cod_collections WHERE id = $1`, [collectionId])
@@ -1491,10 +1492,10 @@ async function runSprint15_9PostgresChecks(freshPool: import('pg').Pool): Promis
   );
   assert.equal(postRiderCash, 0, 'Verified remittance must clear rider floating cash balance cleanly to 0.');
 
-  // Retry after commit: re-invoking verifyRemittance with same verifier must return idempotentReplay without posting duplicate GL
+  // Retry after commit: re-invoking verifyRemittance with same winning verifier must return idempotentReplay without posting duplicate GL
   const verifyRetryRes = await codCashAccountabilityService.verifyRemittance({
     remittanceId: winningRemId,
-    verifierUserId: verifier1UserId,
+    verifierUserId: winningVerifierUserId,
     verifiedAmount: collectedAmount,
   });
   assert.equal(verifyRetryRes.idempotentReplay, true);
