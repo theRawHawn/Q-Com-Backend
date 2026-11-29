@@ -25,11 +25,15 @@ services:
         -c effective_cache_size=768MB
         -c synchronous_commit=on
         -c wal_level=replica
+        -c archive_mode=on
+        -c archive_timeout=60
+        -c archive_command='test ! -f /var/lib/postgresql/wal_archive/%f && cp %p /var/lib/postgresql/wal_archive/%f'
         -c log_min_duration_statement=250
     ports:
       - "5432:5432"
     volumes:
       - staging_pg_data:/var/lib/postgresql/data
+      - staging_pg_wal_archive:/var/lib/postgresql/wal_archive
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U qcom_staging_user -d qcom_staging"]
       interval: 5s
@@ -54,5 +58,7 @@ services:
 volumes:
   staging_pg_data:
     name: qcom_staging_pg16_data
+  staging_pg_wal_archive:
+    name: qcom_staging_pg16_wal_archive
   staging_redis_data:
     name: qcom_staging_redis7_data

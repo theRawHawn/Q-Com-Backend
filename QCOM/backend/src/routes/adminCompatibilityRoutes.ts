@@ -10,6 +10,8 @@ import { toDecimal, roundCurrency, add } from '../modules/pricing/money.js';
 import { isCodPaymentMethod } from '../modules/ledger/ledgerService.js';
 import { codCashAccountabilityService } from '../modules/settlements/codCashAccountabilityService.js';
 import { couponPromotionService, CouponPromotionError } from '../modules/pricing/couponPromotionService.js';
+import { metricsService } from '../modules/observability/metricsService.js';
+import { REDIS_FAILURE_MATRIX } from '../database/redis.js';
 
 export const adminCompatibilityRouter = Router();
 
@@ -1272,4 +1274,43 @@ adminCompatibilityRouter.post('/inventory/:id/adjust-stock', authenticate, requi
     ipAddress: req.ip,
   });
   res.status(200).json({ success: true, message: 'Master catalog stock adjustment recorded', productId: req.params.id });
+});
+
+// ---------------------------------------------------------------------------
+// Sprint 16.2: Operational Observability Metrics & Alerting (No Paid SaaS)
+// ---------------------------------------------------------------------------
+
+adminCompatibilityRouter.get('/observability/metrics', authenticate, requireRole(AUDIT_VIEW_ROLES), async (_req: Request, res: Response): Promise<void> => {
+  try {
+    const snapshot = await metricsService.getOperationalSnapshot();
+    res.status(200).json({
+      success: true,
+      metrics: snapshot.metrics,
+      redisDependencyPolicy: REDIS_FAILURE_MATRIX,
+    });
+  } catch (err: any) {
+    res.status(500).json({
+      success: false,
+      error: 'OBSERVABILITY_METRICS_FAILED',
+      message: safeErrorMessage(err, 'Failed to gather operational observability metrics.'),
+    });
+  }
+});
+
+adminCompatibilityRouter.get('/observability/alerts', authenticate, requireRole(AUDIT_VIEW_ROLES), async (_req: Request, res: Response): Promise<void> => {
+  try {
+    const snapshot = await metricsService.getOperationalSnapshot();
+    const triggered = snapshot.alerts.filter((a) => a.triggered);
+    res.status(200).json({
+      success: true,
+      triggeredCount: triggered.length,
+      alerts: snapshot.alerts,
+    });
+  } catch (err: any) {
+    res.status(500).json({
+      success: false,
+      error: 'OBSERVABILITY_ALERTS_FAILED',
+      message: safeErrorMessage(err, 'Failed to evaluate operational alerts.'),
+    });
+  }
 });

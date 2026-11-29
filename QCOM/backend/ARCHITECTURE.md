@@ -78,25 +78,27 @@ graph TD
 | **Settlement & Ledger**| `src/modules/settlements`, `src/modules/ledger` | Double-entry journal accounting (including COA `5040` grant & return reversal `reversed_platform_subsidy`), merchant payouts, rider earnings, statutory withholding (TDS/TCS) | `general_ledger_accounts`, `general_ledger_entries`, `order_settlement_allocations`, `seller_payouts`, `rider_payouts` |
 | **Outbox & Events** | `src/modules/outbox`, `src/modules/notifications` | Transactional outbox event publishing, push notification queues | `outbox_events`, `notification_campaigns`, `notification_deliveries` |
 | **Realtime** | `src/modules/realtime` | WebSocket connection lifecycle, private channel authorization, ephemeral GPS telemetry | Ephemeral (Redis / Memory) |
-| **Recovery & Reconciliation** | `src/modules/recovery`, `src/modules/reconciliation` | Lease-based financial recovery worker and read-only audit reconciliation (Checks 1–14: payment, COD `13–13F`, pricing/GST/coupons/invoices/credit notes/COA 5040/GL `14A–14J`) | `payment_intents`, `reconciliation_runs`, `reconciliation_discrepancies` |
+| **Recovery & Reconciliation** | `src/modules/recovery`, `src/modules/reconciliation` | Lease-based financial recovery worker (`computeWorkerBackoff` bounded jitter) and read-only audit reconciliation via `getReportingPool()` (Checks 1–14: payment, COD `13–13F`, pricing/GST/coupons/invoices/credit notes/COA 5040/GL `14A–14J`) | `payment_intents`, `reconciliation_runs`, `reconciliation_discrepancies` |
+| **Customer Privacy (DPDP)** | `src/modules/customers`, `src/routes/customerRoutes.ts` | DPDP consent history ledger (`ORDER_FULFILLMENT`, `PROMOTIONAL_MARKETING`, `ANALYTICS_OPTIMIZATION`), portable data export, and financial-safe erasure with active liability blocks | `user_privacy_consents`, `user_privacy_consent_history`, `user_erasure_requests` |
+| **Observability & Graceful Drain** | `src/modules/observability/metricsService.ts`, `src/server.ts` | Live HTTP/DB/pool/queue percentiles & saturation alert rules, `/ready` `503 DRAINING` shutdown coordination, and credential/query redaction | In-memory rolling histograms + PostgreSQL queue depth queries |
 
 ---
 
 ## 3. Request Flow & Transaction Boundaries
 
-1. **Client Request & Transport Guards:** Requests pass Helmet headers, fail-closed CORS (`credentials: false` when wildcard `*`), CIDR-verified IP resolution (`TRUST_PROXY_CIDRS`), Redis-backed sliding-window rate limiters, and input sanitization.
-2. **Authentication & `token_version` Middleware:** Validates JWT signature (`JWT_ACCESS_SECRET` / `JWT_SECRET` alias), checks active `auth_sessions` record, enforces `is_suspended = FALSE`, and validates `token_version` across both HTTP and WebSocket upgrades.
+1. **Client Request & Transport Guards:** Requests pass Helmet headers, fail-closed CORS (`credentials: false` when wildcard `*`), CIDR-verified IP resolution (`TRUST_PROXY_CIDRS`), Redis-backed sliding-window rate limiters, explicit HTTP server timeouts (`HTTP_REQUEST_TIMEOUT_MS`), and URL/query parameter sanitization.
+2. **Authentication & `token_version` Middleware:** Validates JWT signature (`JWT_ACCESS_SECRET` + zero-downtime `JWT_ACCESS_SECRET_PREVIOUS` fallback), checks active `auth_sessions` record, enforces `is_suspended = FALSE` and `deleted_at IS NULL AND anonymized_at IS NULL`, and validates `token_version` across both HTTP and WebSocket upgrades.
 3. **RBAC & Object-Level Authorization:** Evaluates granular permissions (`RequirePermission` / `requireRole`), privilege-escalation boundaries (`SUPER_ADMIN` protection), and strict object ownership (`requireOrderOwnership`, `requireMerchantOwnership`, `requireRiderOwnership`).
-4. **Service Execution & Atomic DB Transaction:** Services execute within `transaction(async (client) => { ... })`. For critical updates (inventory, OTP consumption, refresh rotation, payouts), row-level locks (`FOR UPDATE`) are acquired.
-5. **Outbox Emission:** Event payloads are inserted into `outbox_events` as part of the same SQL transaction.
-6. **Response Dispatch & Error Sanitization:** Production HTTP 500 errors return sanitized messages (`safeErrorMessage`); audit logs automatically scrub credentials and tokens before persistence.
+4. **Service Execution & Least-Privilege DB Roles:** Production runtime executes via `qcom_app_runtime` (`DATABASE_URL`, `NOSUPERUSER`, no DDL, denied `qcom_internal`), reporting/reconciliation reads route through `qcom_readonly` (`DATABASE_REPORTING_URL`), and schema migrations run out-of-band via `qcom_migrator` (`DATABASE_MIGRATION_URL`). For critical updates, row-level locks (`FOR UPDATE`) are acquired inside explicit transactions.
+5. **Outbox Emission:** Event payloads are inserted into `outbox_events` as part of the same SQL transaction and processed via `registerCoreConsumersIdempotent()` with graceful `stopOutboxRelayer()` shutdown.
+6. **Response Dispatch & Error Sanitization:** Production HTTP 500 errors and `/ready` error details omit internal metadata/stacks; audit logs automatically scrub credentials, OTPs, PANs, bank numbers, and UPI VPAs before persistence.
 
 ---
 
 ## 4. Multi-Instance & Scaling Strategy
 
-- **Stateless HTTP Layer:** Backend instances run statelessly behind a standard load balancer.
+- **Stateless HTTP Layer & Graceful Drain:** Backend instances run statelessly behind a standard load balancer. On `SIGTERM`/`SIGINT`, `metricsService.setShuttingDown(true)` immediately flips `GET /ready` to `503 DRAINING` (while `/health/live` stays `200 OK`), followed by draining HTTP keep-alive/in-flight requests (`SHUTDOWN_DRAIN_TIMEOUT_MS`), stopping timers/workers/outbox relayer, closing WebSockets, and ending PG/Redis pools cleanly.
 - **Distributed Lock Management:** PostgreSQL advisory locks (`pg_advisory_lock`) and leasing tables prevent concurrent worker conflicts across instances.
 - **Redis Pub/Sub Backplane:** Multi-instance WebSocket broadcasting uses Redis Pub/Sub (`qcom:ws:broadcast`) both for real-time order telemetry and cross-instance `SESSION_REVOKED` / `USER_LOGOUT_ALL` WebSocket disconnect propagation.
-- **Related Security Specification:** See [SECURITY.md](./SECURITY.md).
+- **Related Specifications:** See [SECURITY.md](./SECURITY.md) and [DEPLOYMENT.md](./DEPLOYMENT.md).
 

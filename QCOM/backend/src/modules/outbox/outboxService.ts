@@ -4,13 +4,22 @@ import { getPool, transaction } from '../../database/connection.js';
 import { OutboxEvent, OutboxEventHandler, StageEventInput } from './outboxTypes.js';
 import { calculateFullJitterDelay } from '../resilience/retryPolicy.js';
 import { stockNotificationConsumer } from '../notifications/stockNotificationConsumer.js';
+import { metricsService } from '../observability/metricsService.js';
 
 export class OutboxService {
   private consumers: Map<string, OutboxEventHandler[]> = new Map();
   private wildcardConsumers: OutboxEventHandler[] = [];
   private relayerTimer: NodeJS.Timeout | null = null;
   private isProcessing = false;
+  private activeBatchPromise: Promise<{ processed: number; succeeded: number; failed: number }> | null = null;
   private maxAttempts = 5;
+  private coreConsumersRegistered = false;
+  private coreCallbacks: {
+    onOrderCreated?: (payload: any) => Promise<void>;
+    onRefundInitiated?: (payload: any) => Promise<void>;
+    onDispatchAssigned?: (payload: any) => Promise<void>;
+    onStockAlert?: (payload: any) => Promise<void>;
+  } = {};
 
   /**
    * Registers a domain event consumer callback.
@@ -264,6 +273,7 @@ export class OutboxService {
         await this.markPublished(evt.id, evt.leaseToken);
         succeeded++;
       } catch (err: any) {
+        metricsService.recordWorkerFailure();
         await this.markFailed(
           evt.id,
           err.message || 'Unknown handler execution error',
@@ -278,30 +288,42 @@ export class OutboxService {
   }
 
   /**
-   * Starts background outbox polling relayer.
+   * Starts background outbox polling relayer with active batch tracking and unreffed timer.
    */
   public startOutboxRelayer(intervalMs: number = 1000): void {
     if (this.relayerTimer) return;
     this.relayerTimer = setInterval(async () => {
       if (this.isProcessing) return;
       this.isProcessing = true;
+      const batchPromise = this.processOutboxBatch(50);
+      this.activeBatchPromise = batchPromise;
       try {
-        await this.processOutboxBatch(50);
+        await batchPromise;
       } catch (err: any) {
+        metricsService.recordWorkerFailure();
         console.error('[OutboxRelayer Error]', err.message);
       } finally {
+        this.activeBatchPromise = null;
         this.isProcessing = false;
       }
     }, intervalMs);
+    this.relayerTimer.unref();
   }
 
   /**
-   * Stops background outbox polling relayer.
+   * Gracefully stops background outbox polling relayer, awaiting any in-flight batch.
    */
-  public stopOutboxRelayer(): void {
+  public async stopOutboxRelayer(): Promise<void> {
     if (this.relayerTimer) {
       clearInterval(this.relayerTimer);
       this.relayerTimer = null;
+    }
+    if (this.activeBatchPromise) {
+      try {
+        await this.activeBatchPromise;
+      } catch {
+        // Suppress batch error during shutdown drain
+      }
     }
   }
 
@@ -332,6 +354,26 @@ export class OutboxService {
   }
 
   /**
+   * Retrieves breakdown of PENDING, DEAD_LETTER, and FAILED outbox queue counts.
+   */
+  public async getQueueCounts(): Promise<{ pending: number; deadLetter: number; failed: number }> {
+    const pool = getPool();
+    const res = await pool.query(`
+      SELECT
+        COUNT(*) FILTER (WHERE status = 'PENDING')::int AS pending,
+        COUNT(*) FILTER (WHERE status = 'DEAD_LETTER')::int AS dead_letter,
+        COUNT(*) FILTER (WHERE status = 'FAILED')::int AS failed
+      FROM outbox_events
+    `);
+    const row = res.rows[0] || {};
+    return {
+      pending: row.pending ?? 0,
+      deadLetter: row.dead_letter ?? 0,
+      failed: row.failed ?? 0,
+    };
+  }
+
+  /**
    * Checks backpressure metrics to throttle publishing or alert when backlog exceeds safety limits.
    */
   public async getBackpressureMetrics(overloadThreshold: number = 5000): Promise<{
@@ -353,11 +395,83 @@ export class OutboxService {
       recommendedBackoffMs,
     };
   }
+
+  public registerCoreConsumersIdempotent(options?: {
+    onOrderCreated?: (payload: any) => Promise<void>;
+    onRefundInitiated?: (payload: any) => Promise<void>;
+    onDispatchAssigned?: (payload: any) => Promise<void>;
+    onStockAlert?: (payload: any) => Promise<void>;
+  }): void {
+    if (options) {
+      this.coreCallbacks = { ...this.coreCallbacks, ...options };
+    }
+    if (this.coreConsumersRegistered) {
+      return;
+    }
+    this.coreConsumersRegistered = true;
+
+    const handleOrderCreated = async (event: OutboxEvent) => {
+      if (this.coreCallbacks.onOrderCreated) {
+        await this.coreCallbacks.onOrderCreated(event.payload);
+      }
+    };
+    this.registerConsumer('OrderCreated', handleOrderCreated);
+    this.registerConsumer('ORDER_CREATED', handleOrderCreated);
+
+    const handleRefundInitiated = async (event: OutboxEvent) => {
+      if (this.coreCallbacks.onRefundInitiated) {
+        await this.coreCallbacks.onRefundInitiated(event.payload);
+      }
+    };
+    this.registerConsumer('RefundInitiated', handleRefundInitiated);
+
+    const handleDispatchAssigned = async (event: OutboxEvent) => {
+      if (this.coreCallbacks.onDispatchAssigned) {
+        await this.coreCallbacks.onDispatchAssigned(event.payload);
+      }
+    };
+    this.registerConsumer('DispatchAssigned', handleDispatchAssigned);
+    this.registerConsumer('DISPATCH_ASSIGNED', handleDispatchAssigned);
+
+    const handleStock = async (event: OutboxEvent) => {
+      if (this.coreCallbacks.onStockAlert) {
+        await this.coreCallbacks.onStockAlert(event.payload);
+      }
+    };
+    this.registerConsumer('INVENTORY_LOW_STOCK', handleStock);
+    this.registerConsumer('InventoryLowStock', handleStock);
+    this.registerConsumer('INVENTORY_OUT_OF_STOCK', handleStock);
+    this.registerConsumer('InventoryOutOfStock', handleStock);
+
+    // Register idempotent lifecycle consumers for all production domain events emitted by services
+    const domainLifecycleEvents = [
+      'ORDER_ACCEPTED',
+      'OrderCancelled',
+      'RefundCompleted',
+      'RefundFailed',
+      'DISPATCH_OFFERED',
+      'DISPATCH_ACCEPTED',
+      'DISPATCH_REJECTED',
+      'DISPATCH_EXPIRED',
+      'ReturnRequested',
+      'ReturnApproved',
+      'ReturnRejected',
+      'ReturnReceivedAtStore',
+      'ReturnAccepted',
+      'ReturnRejectedQC',
+      'InventoryRestocked',
+    ];
+    for (const evtType of domainLifecycleEvents) {
+      this.registerConsumer(evtType, async () => {
+        // Durable acknowledgment / lifecycle telemetry hook (at-least-once safe)
+      });
+    }
+  }
 }
 
 export const outboxService = new OutboxService();
 
-// Automatically wire default stock notification consumers
+// Automatically wire default stock notification consumers once at module initialization
 outboxService.registerConsumer('INVENTORY_LOW_STOCK', async (event) => {
   await stockNotificationConsumer.handleStockAlert(event.payload);
 });
@@ -372,7 +486,7 @@ outboxService.registerConsumer('InventoryOutOfStock', async (event) => {
 });
 
 /**
- * Registers core application consumers for outbox events (OrderCreated, RefundInitiated, DispatchAssigned)
+ * Idempotently registers core application consumers for all production domain outbox events.
  */
 export function registerCoreOutboxConsumers(options?: {
   onOrderCreated?: (payload: any) => Promise<void>;
@@ -380,49 +494,5 @@ export function registerCoreOutboxConsumers(options?: {
   onDispatchAssigned?: (payload: any) => Promise<void>;
   onStockAlert?: (payload: any) => Promise<void>;
 }): void {
-  outboxService.registerConsumer('OrderCreated', async (event) => {
-    if (options?.onOrderCreated) {
-      await options.onOrderCreated(event.payload);
-    }
-  });
-
-  outboxService.registerConsumer('RefundInitiated', async (event) => {
-    if (options?.onRefundInitiated) {
-      await options.onRefundInitiated(event.payload);
-    }
-  });
-
-  outboxService.registerConsumer('DispatchAssigned', async (event) => {
-    if (options?.onDispatchAssigned) {
-      await options.onDispatchAssigned(event.payload);
-    }
-  });
-
-  outboxService.registerConsumer('INVENTORY_LOW_STOCK', async (event) => {
-    if (options?.onStockAlert) {
-      await options.onStockAlert(event.payload);
-    }
-    await stockNotificationConsumer.handleStockAlert(event.payload);
-  });
-
-  outboxService.registerConsumer('InventoryLowStock', async (event) => {
-    if (options?.onStockAlert) {
-      await options.onStockAlert(event.payload);
-    }
-    await stockNotificationConsumer.handleStockAlert(event.payload);
-  });
-
-  outboxService.registerConsumer('INVENTORY_OUT_OF_STOCK', async (event) => {
-    if (options?.onStockAlert) {
-      await options.onStockAlert(event.payload);
-    }
-    await stockNotificationConsumer.handleStockAlert(event.payload);
-  });
-
-  outboxService.registerConsumer('InventoryOutOfStock', async (event) => {
-    if (options?.onStockAlert) {
-      await options.onStockAlert(event.payload);
-    }
-    await stockNotificationConsumer.handleStockAlert(event.payload);
-  });
+  outboxService.registerCoreConsumersIdempotent(options);
 }

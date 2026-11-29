@@ -1,8 +1,8 @@
 # QCOM Authentication, Authorization & Security Architecture (AUTH)
 
 **Compliance Standard:** High-Security Zero-Trust Architecture  
-**Verification Decision:** `HARDENED & VERIFIED LOCALLY AGAINST PG16 + REDIS 7.0.15` (Sprint 15.4)  
-**Last Audit:** Sprint 15.4 Production-Grade Security & Access-Control Hardening
+**Verification Decision:** `VERIFIED IN SPRINT 16.2 CI (PG16.6 + REDIS 7.0.15)`  
+**Last Audit:** Sprint 16.2 Production Security, Privilege Isolation & Operational Resilience
 
 ---
 
@@ -52,9 +52,9 @@
 ## 4. Session Lifecycle, `token_version` & Token Management
 
 - **Cryptographic Session IDs:** UUIDv4 identifiers stored authoritatively in PostgreSQL `auth_sessions`.
-- **JWT Architecture:** Short-lived access tokens signed using HMAC-SHA256 (`JWT_ACCESS_SECRET` or `JWT_SECRET` alias >= 32 chars in production), embedding `sessionId` and `token_version`.
-- **Session Version Enforcement:** Both `authenticate` HTTP middleware and WebSocket upgrade authentication verify `payload.token_version === session.token_version`, returning `401 SESSION_REVOKED` on mismatch. Refresh rotation preserves `auth_sessions.token_version`.
-- **Active Server-Side Revocation:** Logout, password changes, user suspension (`PATCH /api/admin/customers/:id/status`), and admin session reset (`POST /api/admin/customers/:id/reset-session`) revoke both `auth_sessions` and `refresh_tokens` and emit cross-instance WebSocket disconnect events via Redis.
+- **JWT Architecture & Zero-Downtime Rotation:** Short-lived access tokens signed using HMAC-SHA256 (`JWT_ACCESS_SECRET` / `JWT_SECRET` alias >= 32 chars in production), embedding `sessionId` and `token_version`. `verifyAccessToken()` supports seamless overlap verification against `JWT_ACCESS_SECRET_PREVIOUS` (validated via `crypto.timingSafeEqual`, forbidden in production if identical to `JWT_ACCESS_SECRET`).
+- **Session Version & Erasure Enforcement:** Both `authenticate` HTTP middleware, `rbacService.getUserAuthContext`, `authService` (`verifyOtp`, `executeRefreshTokens`, `adminLogin`), and WebSocket upgrade authentication verify `payload.token_version === session.token_version`, `is_suspended = FALSE`, and `deleted_at IS NULL AND anonymized_at IS NULL`, returning `401` on revoked or erased accounts. Refresh rotation preserves `auth_sessions.token_version`.
+- **Active Server-Side Revocation:** Logout, password changes, user suspension (`PATCH /api/admin/customers/:id/status`), DPDP account erasure (`POST /api/v1/profile/erasure`), and admin session reset (`POST /api/admin/customers/:id/reset-session`) revoke both `auth_sessions` and `refresh_tokens` and emit cross-instance WebSocket disconnect events via Redis.
 
 ---
 

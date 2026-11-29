@@ -9,9 +9,17 @@ const envSchema = z.object({
   PORT: z.coerce.number().default(4000),
   LOG_LEVEL: z.enum(['debug', 'info', 'warn', 'error']).default('info'),
 
-  // Database settings
+  // Database settings (runtime least-privilege pool vs migrator/reporting separation)
   DATABASE_URL: z.string().default('postgresql://postgres:postgres@localhost:5432/qcom_db'),
   DATABASE_POOL_URL: z.string().optional(),
+  DATABASE_MIGRATION_URL: z.preprocess(
+    (val) => (typeof val === 'string' && val.trim() === '' ? undefined : val),
+    z.string().optional()
+  ),
+  DATABASE_REPORTING_URL: z.preprocess(
+    (val) => (typeof val === 'string' && val.trim() === '' ? undefined : val),
+    z.string().optional()
+  ),
   DATABASE_MAX_POOL_SIZE: z.coerce.number().min(1).max(50).default(10),
   DATABASE_IDLE_TIMEOUT_MS: z.coerce.number().default(30000),
   DATABASE_CONNECTION_TIMEOUT_MS: z.coerce.number().default(5000),
@@ -19,6 +27,10 @@ const envSchema = z.object({
   DATABASE_QUERY_TIMEOUT_MS: z.coerce.number().default(10000),
   DATABASE_SSL_REJECT_UNAUTHORIZED: z.coerce.boolean().default(true),
   DATABASE_CA_CERT: z.string().optional(),
+
+  // Server Timeouts & Graceful Shutdown Drain
+  HTTP_REQUEST_TIMEOUT_MS: z.coerce.number().min(1000).max(120000).optional(),
+  SHUTDOWN_DRAIN_TIMEOUT_MS: z.coerce.number().min(1000).max(60000).optional(),
 
   // Redis ephemeral settings
   REDIS_URL: z.string().default('redis://localhost:6379'),
@@ -32,13 +44,21 @@ const envSchema = z.object({
   CORS_ALLOWED_ORIGINS: z.string().default('*'),
   TRUST_PROXY_CIDRS: z.string().default(''),
 
-  // Sprint 2: Centralized Authentication & JWT Security Settings
+  // Sprint 2 & 16.2: Centralized Authentication, JWT Security & Zero-Downtime Secret Rotation
   JWT_SECRET: z.string().default('qcom_dev_access_secret_2026_super_secure_key'),
   JWT_ACCESS_SECRET: z.preprocess(
     (val) => val ?? process.env.JWT_SECRET,
     z.string().default('qcom_dev_access_secret_2026_super_secure_key')
   ),
+  JWT_ACCESS_SECRET_PREVIOUS: z.preprocess(
+    (val) => (typeof val === 'string' && val.trim() === '' ? undefined : val),
+    z.string().optional()
+  ),
   JWT_REFRESH_SECRET: z.string().default('qcom_dev_refresh_secret_2026_super_secure_key'),
+  JWT_REFRESH_SECRET_PREVIOUS: z.preprocess(
+    (val) => (typeof val === 'string' && val.trim() === '' ? undefined : val),
+    z.string().optional()
+  ),
   JWT_ISSUER: z.string().default('qcom-auth-engine'),
   JWT_AUDIENCE: z.string().default('qcom-clients'),
   ACCESS_TOKEN_TTL_MINUTES: z.coerce.number().default(15), // 15 minutes access token
@@ -127,6 +147,28 @@ export function validateProductionSecurity(config: EnvConfig): void {
 
     if (!config.JWT_REFRESH_SECRET || defaultDevSecrets.includes(config.JWT_REFRESH_SECRET) || config.JWT_REFRESH_SECRET.length < 32) {
       throw new Error('[Security Exception] Production requires a high-entropy JWT_REFRESH_SECRET of at least 32 characters.');
+    }
+
+    if (config.JWT_ACCESS_SECRET_PREVIOUS) {
+      if (defaultDevSecrets.includes(config.JWT_ACCESS_SECRET_PREVIOUS) || config.JWT_ACCESS_SECRET_PREVIOUS.length < 32) {
+        throw new Error('[Security Exception] Production JWT_ACCESS_SECRET_PREVIOUS must be high-entropy and at least 32 characters.');
+      }
+      if (config.JWT_ACCESS_SECRET_PREVIOUS === config.JWT_ACCESS_SECRET) {
+        throw new Error('[Security Exception] JWT_ACCESS_SECRET_PREVIOUS must differ from current JWT_ACCESS_SECRET during key rotation.');
+      }
+    }
+
+    if (config.JWT_REFRESH_SECRET_PREVIOUS) {
+      if (defaultDevSecrets.includes(config.JWT_REFRESH_SECRET_PREVIOUS) || config.JWT_REFRESH_SECRET_PREVIOUS.length < 32) {
+        throw new Error('[Security Exception] Production JWT_REFRESH_SECRET_PREVIOUS must be high-entropy and at least 32 characters.');
+      }
+      if (config.JWT_REFRESH_SECRET_PREVIOUS === config.JWT_REFRESH_SECRET) {
+        throw new Error('[Security Exception] JWT_REFRESH_SECRET_PREVIOUS must differ from current JWT_REFRESH_SECRET during key rotation.');
+      }
+    }
+
+    if (config.DATABASE_MIGRATION_URL && config.DATABASE_URL && config.DATABASE_MIGRATION_URL === config.DATABASE_URL) {
+      throw new Error('[Security Exception] Production runtime DATABASE_URL must use least-privilege credentials distinct from DATABASE_MIGRATION_URL.');
     }
 
     if (config.TELEPHONY_MODE === 'mock') {
@@ -244,7 +286,11 @@ function parseEnv(): EnvConfig {
     const errorDetails = result.error.issues.map((e: any) => `${e.path.join('.')}: ${e.message}`).join(', ');
     throw new Error(`[Configuration Error] Invalid environment configuration: ${errorDetails}`);
   }
-  const config = result.data;
+  const config: EnvConfig = {
+    ...result.data,
+    HTTP_REQUEST_TIMEOUT_MS: result.data.HTTP_REQUEST_TIMEOUT_MS ?? 30000,
+    SHUTDOWN_DRAIN_TIMEOUT_MS: result.data.SHUTDOWN_DRAIN_TIMEOUT_MS ?? 10000,
+  };
   validateProductionSecurity(config);
   return config;
 }

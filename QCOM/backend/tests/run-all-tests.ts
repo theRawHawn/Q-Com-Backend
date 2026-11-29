@@ -61,11 +61,12 @@ import { runSprint15_8GatewayAgnosticPaymentInfrastructureTests } from './sprint
 import { runSprint15_9CodCashAccountabilityTests } from './sprint15-9-cod-cash-accountability.test.js';
 import { runSprint16_0PricingGstCouponsPromotionsTests } from './sprint16-0-pricing-gst-coupons-promotions.test.js';
 import { runSprint16_1IndependentFinancialIntegrityTests } from './sprint16-1-independent-financial-integrity.test.js';
+import { runSprint16_2ProductionSecurityAndResilienceTests } from './sprint16-2-production-security-and-resilience.test.js';
 import { verifyRedisExactVersion } from '../scripts/verify-redis-version.js';
 
 async function runAllTests() {
   console.log('===========================================================');
-  console.log('  QCOM Unified Backend Engine — Automated Test Suite (Sprint 1–16.1)');
+  console.log('  QCOM Unified Backend Engine — Automated Test Suite (Sprint 1–16.2)');
   console.log('===========================================================');
   const start = Date.now();
   try {
@@ -219,6 +220,9 @@ async function runAllTests() {
 
     // Sprint 16.1 Independent Financial Integrity Verification & Remediation Gate Tests
     await runSprint16_1IndependentFinancialIntegrityTests();
+
+    // Sprint 16.2 Production Security, Privilege Isolation, DPDP, Observability & Resilience Tests
+    await runSprint16_2ProductionSecurityAndResilienceTests();
 
     const duration = ((Date.now() - start) / 1000).toFixed(2);
     console.log('\n===========================================================');

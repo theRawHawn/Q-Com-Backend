@@ -1,7 +1,7 @@
 # QCOM Platform — Engineering Roadmap & Milestone Plan (PLAN)
 
-**Current Milestone:** Sprint 16.1 Independent Financial Integrity Verification & Remediation (Staging Verified)  
-**Release Candidate Target:** v1.0.0-rc2 (Staging-Ready; Production Gated on Founder/Tax/Gateway Approvals)  
+**Current Milestone:** Sprint 16.2 Production Security, DB Privilege Isolation, Financial Recovery & Operational Resilience (CI/Staging Verified)  
+**Release Candidate Target:** v1.0.0-rc3 (Staging-Approved; Live Production Gated on Managed Cloud DB/WAL, PSP/Tax/DPO Sign-Offs)  
 
 ---
 
@@ -19,6 +19,7 @@
 - **Sprint 15.9 & 15.9.1:** COD Cash Accountability & Remittance Integrity (`cod_collections`, `cod_remittances` DB separation of duties, `cod_cash_disputes`, COA `1050`/`2080`/`5030`, Checks `13–13F`) and independent financial verification closure.
 - **Sprint 16.0:** Decimal-safe `bignumber.js` pricing engine, dynamic `indian_states` Place of Supply, GST exclusivity/inclusivity + Cess, fail-closed `422` tax guards, atomic coupon/promotion concurrency (`FOR UPDATE`), DB-backed carts (`carts`/`cart_items`), checkout price-drift guard (`409 PRICE_CHANGED`/`QUOTE_EXPIRED`), prorated credit notes (`credit_notes`), honest `irn: null`, COA `5040`, and Check 14 (`14A–14D`) reconciliation (Migration 031).
 - **Sprint 16.1:** Independent verification & remediation (Migration 032): duplicate-line merge & `distanceKm` bounds, quote ownership/merchant/single-use (`converted_at`)/drift hardening, canonical `Idempotency-Key` payload fingerprint, deterministic discount remainder sweep & funding reconciliation, under-lock `PROMOTION_INACTIVE` guard, `FREE_DELIVERY` return preservation, fail-closed invoice service GST (`TaxAmount` fix eliminating `QCOM_PLATFORM_INVOICE` line drift), sequential partial return `₹0.00` rounding clamp, 3-phase crash-safe return QC (`uq_credit_notes_return_type`), proportional COA `5040` return unwind (`reversed_platform_subsidy`), expanded Check `14E–14J` read-only reconciliation, and pricing/coupon/cart/return rate limiters across 61 backend suites + PG16/Redis 7.0.15 CI.
+- **Sprint 16.2:** Production security, DB privilege isolation & operational resilience (Migration 033): separated PG roles (`qcom_migrator` / `qcom_app_runtime` `NOSUPERUSER` / `qcom_readonly`), `qcom_internal` canary schema isolation, logical `pg_dump`/`pg_restore` + corruption rejection drill + staging WAL archiving (`archive_mode=on`), zero-downtime JWT `*_PREVIOUS` secret rotation, URL/Redis/audit PII & secret scrubbing, idempotent outbox consumer lifecycle + bounded worker jitter backoff, DPDP consent ledger / data export / liability-gated anonymization, observability metrics & alert endpoints (`/api/v1/admin/observability/*`), `503 DRAINING` shutdown coordination, 10 incident runbooks (`runbooks/01–10`), `DEPLOYMENT.md`, and 15 real PG16/Redis 7.0.15 failure-injection scenarios across 62 suites.
 
 ---
 

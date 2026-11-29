@@ -234,7 +234,7 @@ export class AuthService {
 
     // 5. Look up or create user record
     let userRes = await runner.query(
-      `SELECT id, phone, name, email, account_type, is_suspended, suspension_reason 
+      `SELECT id, phone, name, email, account_type, is_suspended, suspension_reason, deleted_at, anonymized_at 
        FROM users WHERE phone = $1`,
       [cleanPhone]
     );
@@ -245,7 +245,7 @@ export class AuthService {
       const createRes = await runner.query(
         `INSERT INTO users (phone, name, is_phone_verified, account_type, created_at, updated_at)
          VALUES ($1, $2, TRUE, 'individual', NOW(), NOW())
-         RETURNING id, phone, name, email, account_type, is_suspended, suspension_reason`,
+         RETURNING id, phone, name, email, account_type, is_suspended, suspension_reason, deleted_at, anonymized_at`,
         [cleanPhone, name || 'QCOM User']
       );
       user = createRes.rows[0];
@@ -264,7 +264,21 @@ export class AuthService {
       await runner.query(`UPDATE users SET is_phone_verified = TRUE, updated_at = NOW() WHERE id = $1`, [user.id]);
     }
 
-    // 6. Enforce Account Suspension Status
+    // 6. Enforce Account Suspension / Erasure Status
+    if (user.deleted_at || user.anonymized_at) {
+      await recordAuditEvent({
+        actorId: user.id,
+        actorType: 'USER',
+        action: 'LOGIN_BLOCKED_ACCOUNT_ERASED',
+        entityType: 'USER',
+        entityId: user.id,
+        ipAddress,
+        userAgent,
+        poolOverride: runner,
+      });
+      throw new Error('Account has been deleted/erased and cannot be accessed.');
+    }
+
     if (user.is_suspended) {
       await recordAuditEvent({
         actorId: user.id,
@@ -386,7 +400,7 @@ export class AuthService {
       // 1. SELECT row FOR UPDATE to lock the refresh token record against concurrent races
       const tokenRes = await txClient.query(
         `SELECT rt.id, rt.session_id, rt.user_id, rt.family_id, rt.is_revoked, rt.rotated_at, rt.expires_at,
-                s.status as session_status, s.token_version, u.is_suspended, u.suspension_reason, u.phone, u.email
+                s.status as session_status, s.token_version, u.is_suspended, u.suspension_reason, u.deleted_at, u.anonymized_at, u.phone, u.email
          FROM refresh_tokens rt
          JOIN auth_sessions s ON s.id = rt.session_id
          JOIN users u ON u.id = rt.user_id
@@ -443,7 +457,11 @@ export class AuthService {
         throw new Error('Session is no longer active.');
       }
 
-      // 5. Check user suspension
+      // 5. Check user erasure / suspension
+      if (tokenRecord.deleted_at || tokenRecord.anonymized_at) {
+        throw new Error('Account has been deleted/erased and cannot be refreshed.');
+      }
+
       if (tokenRecord.is_suspended) {
         throw new Error(`Account suspended: ${tokenRecord.suspension_reason || 'Access denied'}`);
       }
@@ -659,7 +677,7 @@ export class AuthService {
     const adminEmail = `${cleanCode.toLowerCase()}@qcom.local`;
     const userRes = await runner.query(
       `SELECT u.id, u.phone, u.name, u.email, u.is_suspended, u.suspension_reason,
-              u.password_hash, u.failed_password_attempts, u.password_locked_until
+              u.deleted_at, u.anonymized_at, u.password_hash, u.failed_password_attempts, u.password_locked_until
        FROM users u
        WHERE LOWER(u.email) = $1
        LIMIT 1`,
@@ -706,14 +724,14 @@ export class AuthService {
       throw new Error('Invalid administrative credentials.');
     }
 
-    if (user.is_suspended) {
+    if (user.deleted_at || user.anonymized_at || user.is_suspended) {
       await recordAuditEvent({
         actorId: user.id,
         actorType: 'ADMIN',
         action: 'ADMIN_LOGIN_FAILED',
         entityType: 'USER',
         entityId: user.id,
-        newState: { employeeCode: cleanCode, reason: 'ACCOUNT_SUSPENDED' },
+        newState: { employeeCode: cleanCode, reason: user.deleted_at || user.anonymized_at ? 'ACCOUNT_ERASED' : 'ACCOUNT_SUSPENDED' },
         ipAddress,
         userAgent,
         poolOverride: runner,

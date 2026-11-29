@@ -11,16 +11,17 @@ QCOM is an enterprise-grade backend platform powering a 10-to-20 minute quick-co
 | [PRD.md](./PRD.md) | Product requirements, business domain, and applications |
 | [DESIGN.md](./DESIGN.md) | Architectural choices, trade-offs, and domain design |
 | [ARCHITECTURE.md](./ARCHITECTURE.md) | Component inventory, topology, and scaling strategy |
-| [DATABASE.md](./DATABASE.md) | PostgreSQL 16 schema, migrations (001-032), and invariants |
+| [DATABASE.md](./DATABASE.md) | PostgreSQL 16 schema, migrations (001-033), and least-privilege roles |
 | [API.md](./API.md) | HTTP and WebSocket API contracts and error schemas |
-| [AUTH.md](./AUTH.md) | Authentication flows, session lifecycle, and IDOR protection |
-| [SECURITY.md](./SECURITY.md) | Defense-in-depth security & access-control hardening architecture |
+| [AUTH.md](./AUTH.md) | Authentication flows, session lifecycle, rotation, and IDOR protection |
+| [SECURITY.md](./SECURITY.md) | Defense-in-depth security, DB privilege isolation & DPDP hardening |
+| [DEPLOYMENT.md](./DEPLOYMENT.md) | Production deployment topology, separated DB roles, WAL PITR & shutdown drain |
 | [PLAN.md](./PLAN.md) | Engineering milestones and forward roadmap |
 | [SETUP.md](./SETUP.md) | Local development setup and environment configuration |
 | [FEATURES.md](./FEATURES.md) | Feature matrix and implementation status |
 | [INTEGRATIONS.md](./INTEGRATIONS.md) | Service adapters, Redis, and payment provider abstraction |
-| [TESTING.md](./TESTING.md) | Test organization, test commands, and concurrency suites |
-| [DEBUGGING.md](./DEBUGGING.md) | Troubleshooting guides, health probes, and recovery tools |
+| [TESTING.md](./TESTING.md) | Test organization (62 suites), backup/restore drill, and PG16/Redis concurrency suites |
+| [DEBUGGING.md](./DEBUGGING.md) | Troubleshooting guides, observability probes, and incident runbooks (`runbooks/01–10`) |
 | [AGENTS.md](./AGENTS.md) | Instructions and rules for AI coding assistants |
 | [MCP.md](./MCP.md) | Model Context Protocol implementation status (Not Implemented) |
 
@@ -64,7 +65,7 @@ npm --prefix QCOM/backend run db:seed
 npm --prefix QCOM/backend run dev
 ```
 
-### 5. Running the Complete Automated Test Suite (61 Suites)
+### 5. Running the Complete Automated Test Suite (62 Suites)
 ```bash
 npm --prefix QCOM/backend test
 ```

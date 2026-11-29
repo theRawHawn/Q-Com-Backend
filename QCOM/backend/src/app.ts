@@ -3,6 +3,7 @@ import cors from 'cors';
 import { env } from './config/env.js';
 import { checkDatabaseHealth, getPool } from './database/connection.js';
 import { checkRedisHealth } from './database/redis.js';
+import { metricsService } from './modules/observability/metricsService.js';
 import {
   requestIdMiddleware,
   securityHeadersMiddleware,
@@ -103,10 +104,22 @@ export function createApp(): Express {
     });
   });
 
-  // 7. Authoritative Readiness Probe (Checks PostgreSQL & Cache Connectivity)
-  app.get(['/ready', '/health/ready'], async (req: Request, res: Response) => {
+  // 7. Authoritative Readiness Probe (Checks Shutdown Drain State, PostgreSQL & Cache Connectivity)
+  app.get(['/ready', '/health/ready'], async (_req: Request, res: Response) => {
+    if (metricsService.isShuttingDown()) {
+      res.status(503).json({
+        success: false,
+        status: 'DRAINING',
+        database: { status: 'DRAINING' },
+        cache: { status: 'DRAINING' },
+        timestamp: new Date().toISOString(),
+      });
+      return;
+    }
+
     const dbHealth = await checkDatabaseHealth();
     const cacheHealth = await checkRedisHealth();
+    const isProd = env.NODE_ENV === 'production' || process.env.NODE_ENV === 'production';
 
     const activePaymentMode = process.env.PAYMENT_MODE || env.PAYMENT_MODE;
     const isPaymentConfigured = activePaymentMode !== 'none';
@@ -127,14 +140,19 @@ export function createApp(): Express {
           status: cacheHealth.alive ? 'UP' : 'DEGRADED',
           mode: cacheHealth.mode,
           latencyMs: cacheHealth.latencyMs,
-          ...(cacheHealth.error ? { warning: cacheHealth.error } : {}),
+          ...(!isProd && cacheHealth.error ? { warning: cacheHealth.error } : {}),
         },
-        payments: {
-          status: paymentStatus,
-          mode: activePaymentMode,
-          provider: paymentProvider,
-          onlinePaymentsAvailable: isPaymentConfigured,
-        },
+        payments: isProd
+          ? {
+              status: paymentStatus,
+              onlinePaymentsAvailable: isPaymentConfigured,
+            }
+          : {
+              status: paymentStatus,
+              mode: activePaymentMode,
+              provider: paymentProvider,
+              onlinePaymentsAvailable: isPaymentConfigured,
+            },
         timestamp: new Date().toISOString(),
       });
     } else {
@@ -143,19 +161,24 @@ export function createApp(): Express {
         status: 'NOT_READY',
         database: {
           status: 'DOWN',
-          error: dbHealth.error,
+          ...(!isProd && dbHealth.error ? { error: dbHealth.error } : {}),
         },
         cache: {
           status: cacheHealth.alive ? 'UP' : 'DOWN',
           mode: cacheHealth.mode,
           latencyMs: cacheHealth.latencyMs,
         },
-        payments: {
-          status: paymentStatus,
-          mode: activePaymentMode,
-          provider: paymentProvider,
-          onlinePaymentsAvailable: isPaymentConfigured,
-        },
+        payments: isProd
+          ? {
+              status: paymentStatus,
+              onlinePaymentsAvailable: isPaymentConfigured,
+            }
+          : {
+              status: paymentStatus,
+              mode: activePaymentMode,
+              provider: paymentProvider,
+              onlinePaymentsAvailable: isPaymentConfigured,
+            },
         timestamp: new Date().toISOString(),
       });
     }

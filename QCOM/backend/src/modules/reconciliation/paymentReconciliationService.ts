@@ -6,7 +6,7 @@
  */
 
 import pg from 'pg';
-import { getPool, transaction } from '../../database/connection.js';
+import { getPool, getReportingPool, transaction } from '../../database/connection.js';
 import {
   transitionPaymentIntentState,
   transitionPaymentAttemptState,
@@ -1677,7 +1677,7 @@ export class PaymentReconciliationService {
     riderId?: string;
     limit?: number;
   } = {}): Promise<any[]> {
-    const pool = getPool();
+    const pool = getReportingPool();
     const clauses: string[] = [];
     const params: any[] = [];
     let idx = 1;

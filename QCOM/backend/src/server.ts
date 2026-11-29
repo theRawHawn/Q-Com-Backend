@@ -10,15 +10,21 @@ import { bloomFilterService } from './modules/resilience/bloomFilterService.js';
 import { bloomSyncBus } from './modules/resilience/bloomSyncBus.js';
 import { RESILIENCE_CONFIG } from './modules/resilience/resilienceConfig.js';
 import { financialRecoveryWorker } from './modules/recovery/financialRecoveryWorker.js';
+import { metricsService } from './modules/observability/metricsService.js';
 
 const app = createApp();
 
 let rebuildIntervalTimer: NodeJS.Timeout | null = null;
+let inventoryReaperTimer: NodeJS.Timeout | null = null;
 
 const server = app.listen(env.PORT, async () => {
   console.log(`[QCOM Backend] Server started on port ${env.PORT} (NODE_ENV: ${env.NODE_ENV})`);
   console.log(`[QCOM Backend] Database Target: ${sanitizeConnectionString(env.DATABASE_POOL_URL || env.DATABASE_URL)}`);
-  
+  const requestTimeoutMs = env.HTTP_REQUEST_TIMEOUT_MS ?? 30000;
+  server.requestTimeout = requestTimeoutMs;
+  server.headersTimeout = Math.min(60000, requestTimeoutMs + 5000);
+  server.keepAliveTimeout = 65000;
+
   // Attach WebSocket gateway to HTTP server
   realtimeGateway.setupWebSocketServer(server);
   realtimeGateway.attachRedisBackplane();
@@ -99,13 +105,15 @@ const server = app.listen(env.PORT, async () => {
 
   // Start inventory reservation expiry reaper
   if (env.NODE_ENV !== 'test') {
-    setInterval(async () => {
+    inventoryReaperTimer = setInterval(async () => {
       try {
         await inventoryService.reapExpiredReservations(50);
       } catch (err: any) {
+        metricsService.recordWorkerFailure();
         console.warn('[Inventory Reaper Error]', err.message);
       }
-    }, 30000).unref();
+    }, 30000);
+    inventoryReaperTimer.unref();
     console.log('[QCOM Backend] Inventory reservation expiry reaper worker active.');
   }
 
@@ -147,45 +155,59 @@ const server = app.listen(env.PORT, async () => {
   rebuildIntervalTimer.unref();
 });
 
-// Graceful shutdown handling
+// Ordered graceful shutdown: drain readiness -> close HTTP ingress -> await active workers -> close WS/Redis -> drain PG pools
 let isShuttingDown = false;
 
 async function handleShutdown(signal: string) {
   if (isShuttingDown) return;
   isShuttingDown = true;
-  console.log(`[QCOM Backend] Received ${signal}. Starting graceful shutdown...`);
+  metricsService.setShuttingDown(true);
+  console.log(`[QCOM Backend] Received ${signal}. Starting ordered graceful shutdown...`);
 
   if (rebuildIntervalTimer) {
     clearInterval(rebuildIntervalTimer);
     rebuildIntervalTimer = null;
   }
+  if (inventoryReaperTimer) {
+    clearInterval(inventoryReaperTimer);
+    inventoryReaperTimer = null;
+  }
 
-  await financialRecoveryWorker.stop();
-  outboxService.stopOutboxRelayer();
-  realtimeGateway.close();
-
-  // Stop accepting new connections
-  server.close(async () => {
-    console.log('[QCOM Backend] HTTP server closed.');
-    try {
-      await bloomSyncBus.detachRedisSubscriber();
-      console.log('[QCOM Backend] Bloom sync bus Redis subscriber detached.');
-      await closePool();
-      console.log('[QCOM Backend] PostgreSQL connection pool drained.');
-      await closeRedis();
-      console.log('[QCOM Backend] Ephemeral Cache connection closed.');
-      process.exit(0);
-    } catch (err: any) {
-      console.error('[QCOM Backend] Error during shutdown:', err.message);
-      process.exit(1);
-    }
-  });
-
-  // Force close if graceful shutdown hangs
-  setTimeout(() => {
+  const forceTimer = setTimeout(() => {
     console.error('[QCOM Backend] Graceful shutdown timeout exceeded. Forcing process exit.');
     process.exit(1);
-  }, 10000);
+  }, env.SHUTDOWN_DRAIN_TIMEOUT_MS ?? 10000);
+  forceTimer.unref();
+
+  try {
+    await new Promise<void>((resolve) => {
+      server.close((err) => {
+        if (err) console.warn('[QCOM Backend] HTTP server close note:', err.message);
+        resolve();
+      });
+    });
+    console.log('[QCOM Backend] HTTP server stopped accepting connections.');
+
+    await financialRecoveryWorker.stop();
+    await outboxService.stopOutboxRelayer();
+    console.log('[QCOM Backend] Active recovery worker and outbox relayer drained.');
+
+    realtimeGateway.close();
+    await bloomSyncBus.detachRedisSubscriber();
+    console.log('[QCOM Backend] WebSocket gateway and Redis subscribers closed.');
+
+    await closePool();
+    console.log('[QCOM Backend] PostgreSQL connection pools drained.');
+
+    await closeRedis();
+    console.log('[QCOM Backend] Ephemeral Cache connection closed.');
+
+    clearTimeout(forceTimer);
+    process.exit(0);
+  } catch (err: any) {
+    console.error('[QCOM Backend] Error during shutdown:', err.message);
+    process.exit(1);
+  }
 }
 
 process.on('SIGTERM', () => handleShutdown('SIGTERM'));

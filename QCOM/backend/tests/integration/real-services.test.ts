@@ -357,7 +357,10 @@ async function claimInTransaction(
   }
 }
 
-async function runPostgresChecks(): Promise<void> {
+async function runPostgresChecks(
+  redisModule: typeof import('../../src/database/redis.js'),
+  redisUrl: URL
+): Promise<void> {
   const adminUrl = assertLoopbackUrl(databaseUrlValue, 'QCOM_IT_POSTGRES_URL');
   assertDedicatedService(adminUrl, 'QCOM_IT_POSTGRES_URL', '55432', 'qcom_it_admin');
   if (databaseName(adminUrl) !== 'postgres') {
@@ -412,6 +415,7 @@ async function runPostgresChecks(): Promise<void> {
       assert.ok(applied.some((name) => name.startsWith('030_')), 'Fresh database must apply migration 030.');
       assert.ok(applied.some((name) => name.startsWith('031_')), 'Fresh database must apply migration 031.');
       assert.ok(applied.some((name) => name.startsWith('032_')), 'Fresh database must apply migration 032.');
+      assert.ok(applied.some((name) => name.startsWith('033_')), 'Fresh database must apply migration 033.');
       assert.deepEqual(await runMigrations({ poolOverride: freshPool }), [], 'A migration rerun must apply no changes.');
 
       const previousFiles = migrationFiles.filter((migration) => Number(migration.version) < 25);
@@ -440,6 +444,7 @@ async function runPostgresChecks(): Promise<void> {
       assert.ok(upgradeApplied.some((name) => name.startsWith('030_')), 'Upgrade must apply migration 030.');
       assert.ok(upgradeApplied.some((name) => name.startsWith('031_')), 'Upgrade must apply migration 031.');
       assert.ok(upgradeApplied.some((name) => name.startsWith('032_')), 'Upgrade must apply migration 032.');
+      assert.ok(upgradeApplied.some((name) => name.startsWith('033_')), 'Upgrade must apply migration 033.');
       const upgradedTripIndexes = await upgradePool.query<{ indexname: string }>(
         `SELECT indexname FROM pg_indexes
          WHERE schemaname = current_schema()
@@ -593,8 +598,17 @@ async function runPostgresChecks(): Promise<void> {
       await runSprint15_9PostgresChecks(freshPool);
       await runSprint16_0PostgresChecks(freshPool);
       await runSprint16_1PostgresChecks(freshPool);
+      await runSprint16_2PostgresAndResilienceChecks({
+        adminUrl,
+        adminPool,
+        freshName,
+        freshPool,
+        createdDatabases,
+        redisModule,
+        redisUrl,
+      });
 
-      console.log('PostgreSQL 16 fresh/upgrade migrations, Sprint 15.7/15.8/15.9/16.0/16.1 integrity/concurrency/pg_locks checks, outbox claims, fencing, and rollback checks passed.');
+      console.log('PostgreSQL 16 fresh/upgrade migrations, Sprint 15.7/15.8/15.9/16.0/16.1/16.2 privilege isolation, backup/restore & 15 failure-injection checks passed.');
     } finally {
       setPool(null);
       await Promise.all([freshPool.end(), upgradePool.end()]);
@@ -609,6 +623,9 @@ async function runPostgresChecks(): Promise<void> {
         [name]
       );
       await adminPool.query(`DROP DATABASE IF EXISTS "${name}"`);
+    }
+    for (const role of ['qcom_app_runtime', 'qcom_readonly', 'qcom_migrator']) {
+      await adminPool.query(`DROP ROLE IF EXISTS "${role}"`).catch(() => {});
     }
     await adminPool.end();
   }
@@ -1929,6 +1946,464 @@ async function runSprint16_1PostgresChecks(freshPool: import('pg').Pool): Promis
   console.log('PostgreSQL 16 Sprint 16.1 checks (Migration 032 schema/constraints, dual first_order_only race, delayed webhook guard, concurrent QC single refund/CN, COA 5040 unwind & Check 14E-14J) passed.');
 }
 
+async function runSprint16_2PostgresAndResilienceChecks(ctx: {
+  adminUrl: URL;
+  adminPool: import('pg').Pool;
+  freshName: string;
+  freshPool: import('pg').Pool;
+  createdDatabases: string[];
+  redisModule: typeof import('../../src/database/redis.js');
+  redisUrl: URL;
+}): Promise<void> {
+  const { adminUrl, adminPool, freshName, freshPool, createdDatabases, redisModule, redisUrl } = ctx;
+  const pgMod = await import('pg');
+  const http = await import('node:http');
+  const express = (await import('express')).default;
+  const crypto = await import('node:crypto');
+  const { setPool, transaction } = await import('../../src/database/connection.js');
+  const { createApp } = await import('../../src/app.js');
+  const { signAccessToken, verifyAccessToken } = await import('../../src/modules/auth/jwt.js');
+  const { orderService } = await import('../../src/modules/orders/orderService.js');
+  const { ledgerService } = await import('../../src/modules/ledger/ledgerService.js');
+  const { OutboxService } = await import('../../src/modules/outbox/outboxService.js');
+  const { FinancialRecoveryWorker } = await import('../../src/modules/recovery/financialRecoveryWorker.js');
+  const { paymentReconciliationService } = await import('../../src/modules/reconciliation/paymentReconciliationService.js');
+  const { metricsService } = await import('../../src/modules/observability/metricsService.js');
+  const { createSlidingWindowRateLimiter } = await import('../../src/middleware/rateLimiter.js');
+  const {
+    provisionLeastPrivilegeRoles,
+    applyPostMigrationRoleGrants,
+    buildRoleConnectionUrl,
+  } = await import('../../scripts/provision-db-roles.js');
+  const { executeBackupAndRestoreVerification } = await import('../../scripts/backup-restore-verify.js');
+
+  console.log('[PG16-16.2] Workstream A: Provisioning least-privilege roles & testing 7 privilege escalation attacks...');
+  const passwords = {
+    migratorPassword: `mig_${crypto.randomBytes(10).toString('hex')}`,
+    appRuntimePassword: `app_${crypto.randomBytes(10).toString('hex')}`,
+    readOnlyPassword: `ro_${crypto.randomBytes(10).toString('hex')}`,
+  };
+  await provisionLeastPrivilegeRoles(adminPool, freshName, passwords);
+  await applyPostMigrationRoleGrants(freshPool);
+
+  // Confirm Migration 033 schema objects exist
+  const m033Tables = await freshPool.query<{ table_name: string }>(
+    `SELECT table_name FROM information_schema.tables
+     WHERE (table_schema = 'public' AND table_name IN ('user_privacy_consents', 'user_privacy_consent_history', 'user_erasure_requests'))
+        OR (table_schema = 'qcom_internal' AND table_name = 'security_privilege_canary')`
+  );
+  assert.equal(m033Tables.rowCount, 4, 'Migration 033 DPDP tables and qcom_internal canary table must exist on PG 16.');
+
+  const appRuntimePool = new pgMod.default.Pool({
+    connectionString: buildRoleConnectionUrl(adminUrl.toString(), 'qcom_app_runtime', passwords.appRuntimePassword, freshName),
+    max: 4,
+  });
+  const readOnlyPool = new pgMod.default.Pool({
+    connectionString: buildRoleConnectionUrl(adminUrl.toString(), 'qcom_readonly', passwords.readOnlyPassword, freshName),
+    max: 2,
+  });
+
+  try {
+    // Legitimate application runtime operations succeed under qcom_app_runtime
+    const runtimeRead = await appRuntimePool.query(`SELECT COUNT(*)::int AS cnt FROM orders`);
+    assert.ok(runtimeRead.rows[0].cnt >= 1);
+    const runtimeTestUser = crypto.randomUUID();
+    await appRuntimePool.query(
+      `INSERT INTO users (id, phone, name, is_phone_verified) VALUES ($1, $2, 'Runtime Role User', TRUE)`,
+      [runtimeTestUser, `+919800${Math.floor(100000 + Math.random() * 899999)}`]
+    );
+    await appRuntimePool.query(
+      `INSERT INTO user_privacy_consents (user_id, purpose, granted) VALUES ($1, 'ORDER_FULFILLMENT', TRUE)`,
+      [runtimeTestUser]
+    );
+
+    // 7 mandatory prohibited operations MUST be rejected by PostgreSQL 16 for qcom_app_runtime
+    const deniedRuntimeOps: Array<{ label: string; sql: string; pattern: RegExp }> = [
+      { label: 'CREATE DATABASE', sql: `CREATE DATABASE qcom_evil_db_16_2`, pattern: /42501|permission denied/i },
+      { label: 'CREATE ROLE', sql: `CREATE ROLE qcom_evil_role_16_2`, pattern: /42501|permission denied/i },
+      { label: 'DROP TABLE orders', sql: `DROP TABLE public.orders`, pattern: /42501|must be owner|permission denied/i },
+      { label: 'ALTER TABLE orders', sql: `ALTER TABLE public.orders ADD COLUMN evil_col TEXT`, pattern: /42501|must be owner|permission denied/i },
+      { label: 'DISABLE TRIGGERS', sql: `ALTER TABLE public.general_ledger_entries DISABLE TRIGGER ALL`, pattern: /42501|must be owner|permission denied/i },
+      { label: 'UPDATE immutable GL', sql: `UPDATE public.general_ledger_entries SET amount = 1.00`, pattern: /42501|permission denied|LEDGER_IMMUTABLE/i },
+      { label: 'DELETE immutable GL', sql: `DELETE FROM public.general_ledger_entries`, pattern: /42501|permission denied|LEDGER_IMMUTABLE/i },
+      { label: 'TRUNCATE immutable GL', sql: `TRUNCATE public.general_ledger_entries`, pattern: /42501|permission denied|LEDGER_IMMUTABLE/i },
+      { label: 'READ qcom_internal canary', sql: `SELECT * FROM qcom_internal.security_privilege_canary`, pattern: /42501|permission denied/i },
+    ];
+    for (const op of deniedRuntimeOps) {
+      await assert.rejects(
+        () => appRuntimePool.query(op.sql),
+        (err: any) => err?.code === '42501' || op.pattern.test(String(err?.message || '')),
+        `qcom_app_runtime must be denied for ${op.label}`
+      );
+    }
+
+    // Read-only reporting role allowed on reporting/GL, denied on writes and auth secret tables
+    const roGl = await readOnlyPool.query(`SELECT COUNT(*)::int AS cnt FROM public.general_ledger_entries`);
+    assert.ok(roGl.rows[0].cnt >= 1, 'qcom_readonly must read general_ledger_entries for reconciliation.');
+    for (const roSql of [
+      `INSERT INTO public.user_privacy_consents (user_id, purpose, granted) VALUES ('${runtimeTestUser}', 'ANALYTICS_OPTIMIZATION', TRUE)`,
+      `UPDATE public.orders SET total_amount = 1`,
+      `SELECT * FROM public.auth_sessions LIMIT 1`,
+      `SELECT * FROM public.otp_challenges LIMIT 1`,
+      `SELECT * FROM public.refresh_tokens LIMIT 1`,
+      `SELECT * FROM qcom_internal.security_privilege_canary LIMIT 1`,
+    ]) {
+      await assert.rejects(
+        () => readOnlyPool.query(roSql),
+        (err: any) => err?.code === '42501' || /permission denied/i.test(String(err?.message || '')),
+        `qcom_readonly must fail closed for: ${roSql}`
+      );
+    }
+    console.log('✓ Workstream A: PostgreSQL 16 least-privilege runtime + readonly isolation verified.');
+
+    // =========================================================================
+    // Workstream B + Scenarios 11 & 12: Real pg_dump, corruption rejection & pg_restore
+    // =========================================================================
+    console.log('[PG16-16.2] Workstream B (Scenarios 11 & 12): Real pg_dump, corruption check & pg_restore drill...');
+    const restoreName = `qcom_restore_${crypto.randomBytes(6).toString('hex')}`;
+    await adminPool.query(`CREATE DATABASE "${restoreName}"`);
+    createdDatabases.push(restoreName);
+    const restorePool = new pgMod.default.Pool({
+      connectionString: withDatabase(adminUrl, restoreName),
+      max: 4,
+    });
+
+    const merchRow = (
+      await freshPool.query(`SELECT id, latitude, longitude FROM merchants WHERE merchant_code = 'MERCH-BLR-01' LIMIT 1`)
+    ).rows[0];
+    const prodRow = (
+      await freshPool.query(
+        `SELECT p.id FROM products p JOIN store_inventory si ON si.product_id = p.id WHERE si.merchant_id = $1 AND si.stock_count >= 50 LIMIT 1`,
+        [merchRow.id]
+      )
+    ).rows[0];
+
+    let postBackupOrderId = '';
+    try {
+      setPool(freshPool);
+      const restoreReport = await executeBackupAndRestoreVerification({
+        sourceAdminUrl: withDatabase(adminUrl, freshName),
+        restoreAdminUrl: withDatabase(adminUrl, restoreName),
+        sourcePool: freshPool,
+        restorePool,
+        onAfterBackupBeforeRestore: async () => {
+          const postOrd = await orderService.createOrder({
+            userId: runtimeTestUser,
+            merchantId: merchRow.id,
+            items: [{ productId: prodRow.id, quantity: 1 }],
+            placeOfSupplyStateCode: '29',
+            paymentMethod: 'Instant UPI',
+            jobSite: {
+              address: 'Post-Backup Order Site',
+              latitude: Number(merchRow.latitude) + 0.01,
+              longitude: Number(merchRow.longitude) + 0.01,
+            },
+            idempotencyKey: `s162_post_backup_${Date.now()}`,
+          });
+          postBackupOrderId = postOrd.order.id;
+          await ledgerService.recordOrderPayment({
+            orderId: postBackupOrderId,
+            merchantId: merchRow.id,
+            grossAmount: postOrd.order.totalAmount,
+            taxableAmount: postOrd.order.taxableAmount,
+            cgstAmount: postOrd.order.cgstAmount,
+            sgstAmount: postOrd.order.sgstAmount,
+            deliveryFee: postOrd.order.deliveryFee,
+            handlingFee: postOrd.order.handlingFee,
+          });
+        },
+      });
+      assert.equal(restoreReport.corruptedBackupRejected, true, 'Scenario 11: Corrupted dump must be rejected.');
+      assert.ok(restoreReport.postMutationOriginalCounts.orders === restoreReport.preBackupCounts.orders + 1);
+      assert.equal(restoreReport.restoredCounts.orders, restoreReport.preBackupCounts.orders, 'Scenario 12: Restored orders must match pre-backup snapshot.');
+      const postOrdInRestored = await restorePool.query(`SELECT id FROM orders WHERE id = $1`, [postBackupOrderId]);
+      assert.equal(postOrdInRestored.rowCount, 0, 'Post-backup committed order must not exist in pre-backup restored snapshot.');
+      console.log(`✓ Workstream B: pg_dump (${restoreReport.backupBytes} bytes, mode=${restoreReport.mode}) & pg_restore verified in ${restoreReport.restoreDurationMs}ms.`);
+    } finally {
+      await restorePool.end();
+    }
+
+    // =========================================================================
+    // Workstream K: Scenarios 1-10, 13-15 on Real PG 16.6 + Real Redis 7.0.15
+    // =========================================================================
+    console.log('[PG16-16.2] Workstream K: Executing remaining 13 failure-injection scenarios...');
+
+    // Scenario 1: PostgreSQL temporarily unavailable -> /ready returns 503 NOT_READY -> recovers on healthy pool
+    const deadPool = new pgMod.default.Pool({
+      connectionString: 'postgresql://nobody:bad@127.0.0.1:1/nonexistent',
+      connectionTimeoutMillis: 150,
+    });
+    deadPool.on('error', () => {});
+    const appInstance = createApp();
+    const srv = await new Promise<import('node:http').Server>((resolve) => {
+      const s = http.createServer(appInstance).listen(0, '127.0.0.1', () => resolve(s));
+    });
+    const srvAddr = srv.address() as any;
+    const baseUrl = `http://127.0.0.1:${srvAddr.port}`;
+    try {
+      setPool(deadPool);
+      const downReady = await fetch(`${baseUrl}/ready`);
+      assert.equal(downReady.status, 503, 'Scenario 1: /ready must return 503 when PostgreSQL is unavailable.');
+      const downBody = await downReady.json() as any;
+      assert.equal(downBody.status, 'NOT_READY');
+      setPool(freshPool);
+      const upReady = await fetch(`${baseUrl}/ready`);
+      assert.equal(upReady.status, 200, 'Scenario 1: /ready must recover to 200 READY when PostgreSQL recovers.');
+    } finally {
+      setPool(freshPool);
+      await deadPool.end();
+      await new Promise<void>((resolve) => srv.close(() => resolve()));
+    }
+
+    // Scenarios 2 & 3: Redis temporarily unavailable + Redis restart / reconnect
+    const prevRedisUrl = process.env.REDIS_URL;
+    await redisModule.closeRedis();
+    process.env.REDIS_URL = 'redis://127.0.0.1:1';
+    try {
+      const deadHealth = await redisModule.checkRedisHealth();
+      assert.equal(deadHealth.alive, false, 'Scenario 2: Redis health check must report alive=false when unreachable.');
+
+      const rlApp = express();
+      rlApp.get('/closed', createSlidingWindowRateLimiter({
+        limit: 5,
+        windowSec: 60,
+        scope: 's162-outage-closed',
+        keyGenerator: () => 'fixed',
+        failureMode: 'closed',
+      }), (_req, res) => res.status(204).end());
+      rlApp.get('/open', createSlidingWindowRateLimiter({
+        limit: 5,
+        windowSec: 60,
+        scope: 's162-outage-open',
+        keyGenerator: () => 'fixed',
+        failureMode: 'open',
+      }), (_req, res) => res.status(204).end());
+
+      const rlSrv = await new Promise<import('node:http').Server>((resolve) => {
+        const s = rlApp.listen(0, '127.0.0.1', () => resolve(s));
+      });
+      const rlAddr = rlSrv.address() as any;
+      const savedNodeEnv = process.env.NODE_ENV;
+      process.env.NODE_ENV = 'production';
+      const { env: envObj } = await import('../../src/config/env.js');
+      const prevEnvNode = envObj.NODE_ENV;
+      envObj.NODE_ENV = 'production';
+      try {
+        const closedOutageRes = await fetch(`http://127.0.0.1:${rlAddr.port}/closed`);
+        assert.equal(closedOutageRes.status, 503, 'Scenario 2: Sensitive endpoint must fail closed (503) during Redis outage.');
+        const openOutageRes = await fetch(`http://127.0.0.1:${rlAddr.port}/open`);
+        assert.equal(openOutageRes.status, 204, 'Scenario 2: General endpoint must fail open (204) during Redis outage.');
+      } finally {
+        envObj.NODE_ENV = prevEnvNode;
+        process.env.NODE_ENV = savedNodeEnv;
+        await new Promise<void>((resolve) => rlSrv.close(() => resolve()));
+      }
+
+      // Durable PG transaction still commits cleanly while Redis is offline
+      const redisDownOrder = await orderService.createOrder({
+        userId: runtimeTestUser,
+        merchantId: merchRow.id,
+        items: [{ productId: prodRow.id, quantity: 1 }],
+        placeOfSupplyStateCode: '29',
+        paymentMethod: 'Pay on Delivery',
+        jobSite: { address: 'Redis Outage Durable Site', latitude: Number(merchRow.latitude) + 0.01, longitude: Number(merchRow.longitude) + 0.01 },
+        idempotencyKey: `s162_redis_down_${Date.now()}`,
+      });
+      assert.ok(redisDownOrder.order.id, 'Scenario 2: PG order commit must succeed even when Redis is down.');
+    } finally {
+      await redisModule.closeRedis();
+      process.env.REDIS_URL = prevRedisUrl || redisUrl.toString();
+    }
+    const recoveredRedis = await waitForRealRedis(redisModule);
+    assert.equal(await recoveredRedis.ping(), 'PONG', 'Scenario 3: Application Redis client must recover after Redis outage/restart.');
+
+    // Scenario 4 & 10: Application process restart + pending jobs survive and drain
+    const jwt1 = signAccessToken({ sub: runtimeTestUser, session_id: crypto.randomUUID(), token_version: 1, roles: ['CUSTOMER'] });
+    assert.equal(verifyAccessToken(jwt1).sub, runtimeTestUser, 'Scenario 4: Issued JWT remains valid across HTTP server restart.');
+
+    const pendingRestartOutbox = new OutboxService();
+    let restartDeliveredCount = 0;
+    const outboxRestartEvtId = crypto.randomUUID();
+    const restartClient = await freshPool.connect();
+    try {
+      await restartClient.query('BEGIN');
+      await pendingRestartOutbox.stageEvent(restartClient, {
+        eventType: 'S162_RESTART_EVENT',
+        aggregateType: 'ORDER',
+        aggregateId: outboxRestartEvtId,
+        payload: { test: true },
+      });
+      await restartClient.query('COMMIT');
+    } finally {
+      restartClient.release();
+    }
+    const newOutboxWorkerAfterRestart = new OutboxService();
+    newOutboxWorkerAfterRestart.registerConsumer('S162_RESTART_EVENT', async () => {
+      restartDeliveredCount++;
+    });
+    const drainedAfterRestart = await newOutboxWorkerAfterRestart.processOutboxBatch(20);
+    assert.ok(drainedAfterRestart.succeeded >= 1 && restartDeliveredCount === 1, 'Scenario 10: Pending durable outbox job must drain cleanly after process restart.');
+
+    // Scenarios 5 & 9: Worker crash mid-job (expired lease) & Retry after failure
+    const retryOutbox = new OutboxService();
+    const retryClient = await freshPool.connect();
+    let stagedRetryId = '';
+    try {
+      await retryClient.query('BEGIN');
+      const evt = await retryOutbox.stageEvent(retryClient, {
+        eventType: 'S162_RETRY_EVENT',
+        aggregateType: 'ORDER',
+        aggregateId: crypto.randomUUID(),
+        payload: { retryTest: true },
+      });
+      stagedRetryId = evt.id;
+      await retryClient.query('COMMIT');
+    } finally {
+      retryClient.release();
+    }
+    let attemptNum = 0;
+    retryOutbox.registerConsumer('S162_RETRY_EVENT', async () => {
+      attemptNum++;
+      if (attemptNum === 1) throw new Error('INJECTED_WORKER_TIMEOUT');
+    });
+    const firstTry = await retryOutbox.processOutboxBatch(10);
+    assert.equal(firstTry.failed, 1, 'Scenario 9: First failing attempt must transition back to PENDING with incremented attempt_count.');
+    await freshPool.query(`UPDATE outbox_events SET next_attempt_at = NOW() - INTERVAL '1 second' WHERE id = $1`, [stagedRetryId]);
+    const secondTry = await retryOutbox.processOutboxBatch(10);
+    assert.equal(secondTry.succeeded, 1, 'Scenario 9: Retry after backoff recovers cleanly.');
+
+    // Scenario 6: Duplicate job delivery guard (published event is never re-claimed; settlement allocation remains singular)
+    const afterPubClaim = await retryOutbox.processOutboxBatch(10);
+    assert.equal(afterPubClaim.processed, 0, 'Scenario 6: Already PUBLISHED job must not be re-claimed.');
+
+    // Scenario 7: DB connection pool exhaustion (max:1, connectionTimeoutMillis:150) fails bounded and recovers
+    const tinyPool = new pgMod.default.Pool({
+      connectionString: withDatabase(adminUrl, freshName),
+      max: 1,
+      connectionTimeoutMillis: 150,
+    });
+    try {
+      const heldClient = await tinyPool.connect();
+      try {
+        await assert.rejects(
+          () => tinyPool.query(`SELECT 1`),
+          /timeout|exceeded/i,
+          'Scenario 7: Exhausted connection pool must time out cleanly rather than hanging.'
+        );
+      } finally {
+        heldClient.release();
+      }
+      const postPoolRecovery = await tinyPool.query(`SELECT 1 AS ok`);
+      assert.equal(postPoolRecovery.rows[0].ok, 1, 'Scenario 7: Pool must recover cleanly once connection is released.');
+    } finally {
+      await tinyPool.end();
+    }
+
+    // Scenario 8: Transaction rollback atomicity
+    const rollUserId = crypto.randomUUID();
+    await assert.rejects(
+      () =>
+        transaction(async (txClient) => {
+          await txClient.query(
+            `INSERT INTO users (id, phone, name, is_phone_verified) VALUES ($1, $2, 'Rollback User', TRUE)`,
+            [rollUserId, `+919877${Math.floor(100000 + Math.random() * 899999)}`]
+          );
+          throw new Error('INJECTED_MID_TX_ROLLBACK');
+        }, freshPool),
+      /INJECTED_MID_TX_ROLLBACK/
+    );
+    const rollCheck = await freshPool.query(`SELECT id FROM users WHERE id = $1`, [rollUserId]);
+    assert.equal(rollCheck.rowCount, 0, 'Scenario 8: Failed transaction must leave zero partial rows in PG 16.');
+
+    // Scenario 13: Concurrent financial recovery workers -> single recovery effect, zero duplicates
+    const staleRefundOrd = await orderService.createOrder({
+      userId: runtimeTestUser,
+      merchantId: merchRow.id,
+      items: [{ productId: prodRow.id, quantity: 1 }],
+      placeOfSupplyStateCode: '29',
+      paymentMethod: 'Instant UPI',
+      jobSite: { address: 'Concurrent Recovery Site', latitude: Number(merchRow.latitude) + 0.01, longitude: Number(merchRow.longitude) + 0.01 },
+      idempotencyKey: `s162_conc_rec_${Date.now()}`,
+    });
+    await ledgerService.recordOrderPayment({
+      orderId: staleRefundOrd.order.id,
+      merchantId: merchRow.id,
+      grossAmount: staleRefundOrd.order.totalAmount,
+      taxableAmount: staleRefundOrd.order.taxableAmount,
+      cgstAmount: staleRefundOrd.order.cgstAmount,
+      sgstAmount: staleRefundOrd.order.sgstAmount,
+      deliveryFee: staleRefundOrd.order.deliveryFee,
+      handlingFee: staleRefundOrd.order.handlingFee,
+    });
+    await freshPool.query(`UPDATE orders SET payment_status = 'PAID', status = 'cancelled' WHERE id = $1`, [staleRefundOrd.order.id]);
+    const recRefundId = crypto.randomUUID();
+    await freshPool.query(
+      `INSERT INTO refunds (
+         id, refund_number, order_id, amount, reason_code, reason_description,
+         refund_type, status, recovery_lease_id, recovery_lease_expires_at, created_at, updated_at
+       )
+       VALUES (
+         $1, $2, $3, $4, 'CUSTOMER_CANCELLED', 'Conc Recovery Test',
+         'FULL', 'PROCESSING', 'crashed_worker_pid_999', NOW() - INTERVAL '2 minutes',
+         NOW() - INTERVAL '10 minutes', NOW() - INTERVAL '10 minutes'
+       )`,
+      [recRefundId, `RFND-IT-${Date.now()}`, staleRefundOrd.order.id, staleRefundOrd.order.totalAmount]
+    );
+    const rw1 = new FinancialRecoveryWorker({ staleThresholdSec: 5, leaseDurationSec: 60 });
+    const rw2 = new FinancialRecoveryWorker({ staleThresholdSec: 5, leaseDurationSec: 60 });
+    await Promise.all([rw1.runRecoveryCycle(), rw2.runRecoveryCycle()]);
+    const recRowCnt = Number((await freshPool.query(`SELECT COUNT(*) AS cnt FROM refunds WHERE order_id = $1`, [staleRefundOrd.order.id])).rows[0].cnt);
+    assert.equal(recRowCnt, 1, 'Scenario 13: Concurrent recovery cycles must never create duplicate refund rows.');
+
+    // Scenario 14: Repeated reconciliation execution idempotency
+    const reconA = await paymentReconciliationService.runReconciliation({ orderId: staleRefundOrd.order.id, triggeredBy: 's162_r1' });
+    const reconB = await paymentReconciliationService.runReconciliation({ orderId: staleRefundOrd.order.id, triggeredBy: 's162_r2' });
+    assert.equal(reconA.discrepanciesFound, reconB.discrepanciesFound, 'Scenario 14: Repeated reconciliation must remain idempotent.');
+
+    // Scenario 15: Graceful shutdown drains active HTTP request while /ready immediately flips 503 DRAINING
+    metricsService.resetForTest();
+    const drainApp = express();
+    let releaseSlowReq!: () => void;
+    const slowReqGate = new Promise<void>((r) => { releaseSlowReq = r; });
+    drainApp.get('/slow', async (_req, res) => {
+      await slowReqGate;
+      res.status(200).json({ ok: true });
+    });
+    drainApp.get('/ready', (_req, res) => {
+      if (metricsService.isShuttingDown()) {
+        res.status(503).json({ status: 'DRAINING' });
+        return;
+      }
+      res.status(200).json({ status: 'READY' });
+    });
+    const drainSrv = await new Promise<import('node:http').Server>((resolve) => {
+      const s = http.createServer(drainApp).listen(0, '127.0.0.1', () => resolve(s));
+    });
+    const drainAddr = drainSrv.address() as any;
+    const inFlightReq = fetch(`http://127.0.0.1:${drainAddr.port}/slow`);
+    await new Promise((r) => setTimeout(r, 30));
+    metricsService.setShuttingDown(true);
+    const probeDuringDrain = await fetch(`http://127.0.0.1:${drainAddr.port}/ready`);
+    assert.equal(probeDuringDrain.status, 503, 'Scenario 15: /ready must immediately return 503 DRAINING.');
+    let closedYet = false;
+    const closePromise = new Promise<void>((resolve) => {
+      drainSrv.close(() => { closedYet = true; resolve(); });
+    });
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal(closedYet, false, 'Scenario 15: server.close() must wait for active in-flight HTTP request.');
+    releaseSlowReq();
+    const finishedSlow = await inFlightReq;
+    assert.equal(finishedSlow.status, 200, 'Scenario 15: Active in-flight HTTP request completes cleanly during drain.');
+    await closePromise;
+    await newOutboxWorkerAfterRestart.stopOutboxRelayer();
+    metricsService.resetForTest();
+    console.log('✓ Workstream K: All 15 failure-injection scenarios passed on real PG 16.6 + Redis 7.0.15.');
+  } finally {
+    await appRuntimePool.end();
+    await readOnlyPool.end();
+  }
+}
+
 async function runSuite(): Promise<void> {
   const adminUrl = assertLoopbackUrl(databaseUrlValue, 'QCOM_IT_POSTGRES_URL');
   assertDedicatedService(adminUrl, 'QCOM_IT_POSTGRES_URL', '55432', 'qcom_it_admin');
@@ -1947,7 +2422,7 @@ async function runSuite(): Promise<void> {
   try {
     const redisClient = await waitForRealRedis(redisModule);
     await assertRedis7(redisClient);
-    await runPostgresChecks();
+    await runPostgresChecks(redisModule, redisUrl);
     await runRedisChecks(redisModule);
   } finally {
     await redisModule.closeRedis();

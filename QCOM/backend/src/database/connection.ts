@@ -1,9 +1,12 @@
 import pg from 'pg';
-import { env, sanitizeConnectionString } from '../config/env.js';
+import { env } from '../config/env.js';
+import { metricsService } from '../modules/observability/metricsService.js';
 
 const { Pool } = pg;
 
 let pool: pg.Pool | null = null;
+let reportingPool: pg.Pool | null = null;
+let migrationPool: pg.Pool | null = null;
 
 export interface QueryResult<T = any> {
   rows: T[];
@@ -26,11 +29,11 @@ export function getPool(): pg.Pool {
       connectionTimeoutMillis: env.DATABASE_CONNECTION_TIMEOUT_MS,
       statement_timeout: env.DATABASE_STATEMENT_TIMEOUT_MS,
       query_timeout: env.DATABASE_QUERY_TIMEOUT_MS,
-      ssl: env.NODE_ENV === 'production' && !connectionString.includes('localhost') 
+      ssl: env.NODE_ENV === 'production' && !connectionString.includes('localhost') && !connectionString.includes('127.0.0.1')
         ? {
             rejectUnauthorized: env.DATABASE_SSL_REJECT_UNAUTHORIZED,
             ca: env.DATABASE_CA_CERT || undefined,
-          } 
+          }
         : undefined,
     });
 
@@ -39,6 +42,88 @@ export function getPool(): pg.Pool {
     });
   }
   return pool;
+}
+
+/**
+ * Returns a read-only reporting pool when DATABASE_REPORTING_URL is configured;
+ * safely falls back to the primary runtime pool in single-role local/test runs.
+ */
+export function getReportingPool(): pg.Pool {
+  if (pool && (pool as any).__pgMemDb) {
+    return pool;
+  }
+  const reportingUrl = process.env.DATABASE_REPORTING_URL || env.DATABASE_REPORTING_URL;
+  if (!reportingUrl) {
+    return getPool();
+  }
+  if (!reportingPool) {
+    reportingPool = new Pool({
+      connectionString: reportingUrl,
+      max: Math.max(2, Math.floor(env.DATABASE_MAX_POOL_SIZE / 2)),
+      idleTimeoutMillis: env.DATABASE_IDLE_TIMEOUT_MS,
+      connectionTimeoutMillis: env.DATABASE_CONNECTION_TIMEOUT_MS,
+      statement_timeout: env.DATABASE_STATEMENT_TIMEOUT_MS,
+      query_timeout: env.DATABASE_QUERY_TIMEOUT_MS,
+      ssl: env.NODE_ENV === 'production' && !reportingUrl.includes('localhost') && !reportingUrl.includes('127.0.0.1')
+        ? {
+            rejectUnauthorized: env.DATABASE_SSL_REJECT_UNAUTHORIZED,
+            ca: env.DATABASE_CA_CERT || undefined,
+          }
+        : undefined,
+    });
+    reportingPool.on('error', (err) => {
+      console.error('[Reporting Pool Error] Unexpected idle client error:', err.message);
+    });
+  }
+  return reportingPool;
+}
+
+/**
+ * Creates a dedicated DDL/migration pool using DATABASE_MIGRATION_URL when configured,
+ * keeping DDL privileges isolated from runtime application connections.
+ */
+export function createMigrationPool(): pg.Pool {
+  const migrationUrl = process.env.DATABASE_MIGRATION_URL || env.DATABASE_MIGRATION_URL || env.DATABASE_URL;
+  if (!migrationPool) {
+    migrationPool = new Pool({
+      connectionString: migrationUrl,
+      max: 2,
+      idleTimeoutMillis: env.DATABASE_IDLE_TIMEOUT_MS,
+      connectionTimeoutMillis: env.DATABASE_CONNECTION_TIMEOUT_MS,
+      ssl: env.NODE_ENV === 'production' && !migrationUrl.includes('localhost') && !migrationUrl.includes('127.0.0.1')
+        ? {
+            rejectUnauthorized: env.DATABASE_SSL_REJECT_UNAUTHORIZED,
+            ca: env.DATABASE_CA_CERT || undefined,
+          }
+        : undefined,
+    });
+    migrationPool.on('error', (err) => {
+      console.error('[Migration Pool Error] Unexpected idle client error:', err.message);
+    });
+  }
+  return migrationPool;
+}
+
+export function getPoolStats(): {
+  totalCount: number;
+  idleCount: number;
+  waitingCount: number;
+  maxPoolSize: number;
+} {
+  if (!pool) {
+    return {
+      totalCount: 0,
+      idleCount: 0,
+      waitingCount: 0,
+      maxPoolSize: env.DATABASE_MAX_POOL_SIZE,
+    };
+  }
+  return {
+    totalCount: typeof (pool as any).totalCount === 'number' ? (pool as any).totalCount : 0,
+    idleCount: typeof (pool as any).idleCount === 'number' ? (pool as any).idleCount : 0,
+    waitingCount: typeof (pool as any).waitingCount === 'number' ? (pool as any).waitingCount : 0,
+    maxPoolSize: env.DATABASE_MAX_POOL_SIZE,
+  };
 }
 
 /**
@@ -63,6 +148,7 @@ export async function query<T = any>(text: string, params?: any[]): Promise<Quer
     };
   } catch (err: any) {
     const duration = Date.now() - start;
+    metricsService.recordDbQueryError();
     // Log query failure without leaking database password or credentials
     console.error(`[Database Query Error] [${duration}ms] Error: ${err.message}. SQL snippet: "${text.slice(0, 100)}..."`);
     throw err;
@@ -119,13 +205,16 @@ export async function transaction<T>(
     return next;
   }
 
+  const txStart = Date.now();
   const client = await currentPool.connect();
   try {
     await client.query('BEGIN');
     const result = await callback(client);
     await client.query('COMMIT');
+    metricsService.recordDbTransaction(true, Date.now() - txStart);
     return result;
   } catch (err: any) {
+    metricsService.recordDbTransaction(false, Date.now() - txStart);
     console.error('[Database Transaction Error]', err?.code || 'ERR', err?.message || err);
     try {
       await client.query('ROLLBACK');
@@ -160,9 +249,17 @@ export async function checkDatabaseHealth(): Promise<{ alive: boolean; latencyMs
 }
 
 /**
- * Drains and gracefully closes the connection pool.
+ * Drains and gracefully closes all active PostgreSQL connection pools.
  */
 export async function closePool(): Promise<void> {
+  if (reportingPool) {
+    await reportingPool.end();
+    reportingPool = null;
+  }
+  if (migrationPool) {
+    await migrationPool.end();
+    migrationPool = null;
+  }
   if (pool) {
     await pool.end();
     pool = null;

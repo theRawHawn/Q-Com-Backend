@@ -20,14 +20,17 @@
    cp .env.example .env
    ```
 
-3. Configure variables in `.env`:
+3. Configure variables in `.env` (see `.env.example` for full list):
    - `PORT=4000`
    - `NODE_ENV=development`
-   - `DATABASE_URL=postgresql://qcom_user:qcom_password@127.0.0.1:5432/qcom_db`
+   - `DATABASE_URL=postgresql://qcom_user:qcom_password@127.0.0.1:5432/qcom_db` (Production: use `qcom_app_runtime` `NOSUPERUSER` role)
+   - `DATABASE_MIGRATION_URL` (Production: separate `qcom_migrator` owner credential; never equals `DATABASE_URL` in production)
+   - `DATABASE_REPORTING_URL` (Optional/Production: `qcom_readonly` role for reconciliation/analytics reads)
    - `REDIS_URL=redis://127.0.0.1:6379`
    - `JWT_ACCESS_SECRET=<high-entropy-secret-minimum-32-chars>`
    - `JWT_REFRESH_SECRET=<high-entropy-secret-minimum-32-chars>`
-   - `PAYMENT_MODE=mock` (Never use live payment credentials in development)
+   - `JWT_ACCESS_SECRET_PREVIOUS` / `JWT_REFRESH_SECRET_PREVIOUS` (Optional during zero-downtime key rotation window)
+   - `PAYMENT_MODE=mock` (Never use live payment credentials in development; production pre-PSP uses `none`)
    - `TELEPHONY_MODE=mock`
 
 ---
@@ -67,7 +70,7 @@ If the active Redis server does not report exact `redis_version:7.0.15`, `verify
 
 ### Database Migrations & Seeds
 
-1. Run schema migrations (`001`–`027`):
+1. Run schema migrations (`001`–`033`):
    ```bash
    npm --prefix QCOM/backend run db:migrate
    ```
@@ -75,6 +78,12 @@ If the active Redis server does not report exact `redis_version:7.0.15`, `verify
 2. Seed initial development fixtures (demo merchants, catalog, tax rules):
    ```bash
    npm --prefix QCOM/backend run db:seed
+   ```
+
+3. Provision least-privilege PostgreSQL roles & verify backup/restore drill (optional in local dev, standard in staging/prod):
+   ```bash
+   npm --prefix QCOM/backend run db:roles:provision
+   npm --prefix QCOM/backend run db:backup:verify
    ```
 
 ---

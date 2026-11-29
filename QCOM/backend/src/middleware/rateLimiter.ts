@@ -1,6 +1,7 @@
 import { Request, Response, NextFunction } from 'express';
 import { createHash as hash } from 'node:crypto';
 import { slidingWindowRateLimit } from '../database/redis.js';
+import { metricsService } from '../modules/observability/metricsService.js';
 
 export interface RateLimiterOptions {
   limit: number;
@@ -67,6 +68,7 @@ export function createSlidingWindowRateLimiter(
       res.setHeader('X-RateLimit-Reset', (blocked?.resetSec ?? resetSec).toString());
 
       if (blocked) {
+        metricsService.recordRateLimitRejection(false);
         res.setHeader('Retry-After', blocked.resetSec.toString());
         res.status(429).json({
           success: false,
@@ -82,6 +84,7 @@ export function createSlidingWindowRateLimiter(
 
       next();
     } catch (err: any) {
+      metricsService.recordRateLimitRejection(true);
       console.error('[RateLimiter Error] Distributed rate-limit evaluation failed.');
       if (failureMode === 'open') {
         res.setHeader('X-RateLimit-Status', 'unavailable');

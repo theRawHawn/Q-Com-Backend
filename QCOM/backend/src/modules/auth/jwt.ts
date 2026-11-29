@@ -39,7 +39,7 @@ export function signAccessToken(
   payload: Omit<JwtPayload, 'iat' | 'exp' | 'iss' | 'aud' | 'token_version'> & { token_version?: number; ttlMinutes?: number },
   secretOverride?: string
 ): string {
-  const secret = secretOverride || env.JWT_ACCESS_SECRET;
+  const secret = secretOverride || process.env.JWT_ACCESS_SECRET || env.JWT_ACCESS_SECRET;
   const nowSec = Math.floor(Date.now() / 1000);
   const ttlSec = (payload.ttlMinutes || env.ACCESS_TOKEN_TTL_MINUTES) * 60;
 
@@ -105,18 +105,27 @@ export function verifyAccessToken(
     throw new Error(`Unsupported or invalid JWT algorithm: ${header?.alg}. Only HS256 is permitted.`);
   }
 
-  // 2. Verify Cryptographic Signature
-  const secret = options?.secretOverride || env.JWT_ACCESS_SECRET;
-  const expectedSigBuffer = crypto
-    .createHmac('sha256', secret)
-    .update(`${encodedHeader}.${encodedPayload}`)
-    .digest();
-  const expectedEncodedSig = base64UrlEncode(expectedSigBuffer);
+  // 2. Verify Cryptographic Signature (supports active secret and optional previous secret for zero-downtime rotation)
+  const primarySecret = options?.secretOverride || process.env.JWT_ACCESS_SECRET || env.JWT_ACCESS_SECRET;
+  const previousSecret = options?.secretOverride
+    ? undefined
+    : (process.env.JWT_ACCESS_SECRET_PREVIOUS || env.JWT_ACCESS_SECRET_PREVIOUS);
 
-  const sigBuffer = Buffer.from(encodedSignature);
-  const expectedSigStrBuffer = Buffer.from(expectedEncodedSig);
+  const verifyWithSecret = (secret: string): boolean => {
+    const expectedSigBuffer = crypto
+      .createHmac('sha256', secret)
+      .update(`${encodedHeader}.${encodedPayload}`)
+      .digest();
+    const expectedEncodedSig = base64UrlEncode(expectedSigBuffer);
+    const sigBuffer = Buffer.from(encodedSignature);
+    const expectedSigStrBuffer = Buffer.from(expectedEncodedSig);
+    return sigBuffer.length === expectedSigStrBuffer.length && crypto.timingSafeEqual(sigBuffer, expectedSigStrBuffer);
+  };
 
-  if (sigBuffer.length !== expectedSigStrBuffer.length || !crypto.timingSafeEqual(sigBuffer, expectedSigStrBuffer)) {
+  const validPrimary = verifyWithSecret(primarySecret);
+  const validPrevious = !validPrimary && previousSecret ? verifyWithSecret(previousSecret) : false;
+
+  if (!validPrimary && !validPrevious) {
     throw new Error('Invalid JWT signature');
   }
 

@@ -12,6 +12,8 @@
     "test:integration:real-services": "tsx tests/integration/real-services.test.ts",
     "db:migrate": "tsx scripts/migrate.ts",
     "db:seed": "tsx scripts/seed.ts",
+    "db:roles:provision": "tsx scripts/provision-db-roles.ts",
+    "db:backup:verify": "tsx scripts/backup-restore-verify.ts",
     "verify:redis": "tsx scripts/verify-redis-version.ts"
   },
   "dependencies": {

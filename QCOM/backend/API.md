@@ -44,6 +44,9 @@
 | `/orders/:orderId/cancel` | POST | Bearer (`requireOrderOwnership`) | Cancels unassigned/unpacked order with stock restitution and coupon/promo reservation release |
 | `/invoices/order/:orderId` & `/text` | GET | Bearer (`requireOrderOwnership`) | Downloads GST tax invoice JSON/text (dynamic Indian FY, fail-closed GST, honest `irn: null` when IRP disabled) |
 | `/invoices/order/:orderId/credit-notes` & `/text` | GET | Bearer (`requireOrderOwnership`) | Lists/prints GST Credit Notes (unique per return & type, sequential rounding parity) |
+| `/v1/profile/consents` | GET / PUT | Bearer | Lists or updates DPDP consent preferences (`ORDER_FULFILLMENT`, `PROMOTIONAL_MARKETING`, `ANALYTICS_OPTIMIZATION`) with immutable history |
+| `/v1/profile/data-export` | GET | Bearer | Returns portable JSON data export covering profile, saved addresses, consents, and statutory GST retention notice |
+| `/v1/profile/erasure` (`DELETE /v1/profile`) | POST / DELETE | Bearer | Anonymizes personal data and revokes sessions (`409 ERASURE_BLOCKED_ACTIVE_LIABILITIES` if open orders/returns or unresolved rider COD cash exist; retains immutable GL/orders/invoices) |
 
 ---
 
@@ -110,6 +113,8 @@ All `/api/admin/*` endpoints require valid JWT `Authorization: Bearer <token>`; 
 | `/v1/admin/coupons` (`GET`, `POST`, `PATCH /:id`) | GET/POST/PATCH | `SUPER_ADMIN`, `FINANCE_ADMIN`, `OPERATIONS` | Manages coupon definitions, usage limits, funding splits & conflict groups (audited) |
 | `/v1/admin/promotions` (`GET`, `POST`, `PATCH /:id`, `DELETE /:id`) | GET/POST/PATCH/DELETE | `SUPER_ADMIN`, `FINANCE_ADMIN`, `OPERATIONS` | Manages promotional rules (`CART_SLAB`, `BOGO`, `CATEGORY_DISCOUNT`, `FREE_DELIVERY`) |
 | `/v1/admin/discounts/report` | GET | `SUPER_ADMIN`, `FINANCE_ADMIN`, `OPERATIONS` | Aggregated seller vs. platform discount funding & COA `5040` subsidy report |
+| `/v1/admin/observability/metrics` | GET | `SUPER_ADMIN`, `ADMIN`, `FINANCE_ADMIN`, `OPERATIONS` | Rolling HTTP latency/error percentiles, PG pool stats, queue/backlog depths, Redis policy matrix |
+| `/v1/admin/observability/alerts` | GET | `SUPER_ADMIN`, `ADMIN`, `FINANCE_ADMIN`, `OPERATIONS` | Live saturation, 5xx, outbox DLQ, stale refund, COD SLA, and Redis health alert evaluations with runbook links |
 
 ---
 
@@ -123,6 +128,6 @@ All `/api/admin/*` endpoints require valid JWT `Authorization: Bearer <token>`; 
 
 ## 7. Health & Telemetry Probes
 
-- `GET /health/live`: Process liveness probe (returns 200 OK).
-- `GET /health/ready`: Database connection and Redis cluster readiness check (returns 200 OK or 503 Service Unavailable).
+- `GET /health/live`: Process liveness probe (remains `200 OK` during graceful drain until server closes).
+- `GET /ready` & `GET /health/ready`: Database and Redis readiness check (returns `200 READY` or `503 NOT_READY`; immediately returns `503 DRAINING` once `SIGTERM` shutdown starts). In `NODE_ENV=production`, strips internal `error`, `warning`, `payments.mode`, and `payments.provider` details.
 

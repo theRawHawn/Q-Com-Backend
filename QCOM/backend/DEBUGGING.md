@@ -7,7 +7,7 @@
 | Endpoint | Expected Status | Troubleshooting Action on Failure |
 | :--- | :--- | :--- |
 | `GET /health/live` | `200 OK` | Process is unresponsive or Node.js event loop blocked. Check heap dumps or process restart logs. |
-| `GET /health/ready` | `200 OK` | PostgreSQL database connection or Redis cluster failed. Check `DATABASE_URL` connectivity and pool saturation. |
+| `GET /ready` (`GET /health/ready`) | `200 OK` | PostgreSQL database connection or Redis cluster failed (`NOT_READY`), or instance is actively draining `SIGTERM` (`503 DRAINING`). Check `DATABASE_URL` connectivity, pool saturation, and `/api/v1/admin/observability/alerts`. |
 
 ---
 
@@ -27,7 +27,7 @@
   ```sql
   SELECT * FROM payment_intent_recovery_leases WHERE status = 'ACTIVE';
   ```
-- **Resolution:** `financialRecoveryWorker` will automatically claim expired leases and re-query provider status.
+- **Resolution:** `financialRecoveryWorker` will automatically claim expired leases with bounded jitter backoff (`computeWorkerBackoff`: 5s–30m) and re-query provider status.
 
 ### 2.3 Webhook Deduplication & Signature Errors
 - **Symptom:** Webhook returns `400 Bad Request: INVALID_WEBHOOK_SIGNATURE`.
@@ -37,19 +37,19 @@
 
 ### 2.4 WebSocket Handshake Failure
 - **Symptom:** Client connection to `/ws/v1` receives `401 Unauthorized`.
-- **Resolution:** Ensure client includes `?token=<valid_jwt>` in query parameters or passes `Authorization: Bearer <jwt>`. Expired or revoked sessions will be rejected.
+- **Resolution:** Ensure client includes `?token=<valid_jwt>` in query parameters or passes `Authorization: Bearer <jwt>`. Query params are redacted from HTTP logs (`sanitizeUrlForLog`). Expired, revoked, suspended, or DPDP-erased sessions will be rejected.
 
 ---
 
 ## 3. Security Warning
 
-**Never log raw passwords, OTP codes, bearer tokens, session keys, or payment gateway secrets.**  
-All system logs must sanitize authorization headers and sensitive payload fields before writing to output streams.
+**Never log raw passwords, OTP codes, bearer tokens, session keys, PANs, bank accounts, UPI VPAs, DB/Redis URLs, or payment gateway secrets.**  
+`requestLogger.ts`, `errorHandler.ts`, `redis.ts`, and `auditService.ts` automatically scrub query parameters, connection credentials, production stack traces, and sensitive audit payload fields before writing logs or `audit_logs`.
 
 ## 4. Rate-Limiter Degradation
 
 - `429 RATE_LIMIT_EXCEEDED`: inspect the route's `Retry-After` header and verify whether the client is retrying across equivalent aliases, which share a policy scope.
-- `503 RATE_LIMIT_UNAVAILABLE`: Redis could not enforce a security-sensitive distributed limit. Check Redis connectivity and latency; do not disable the fail-closed route policy to restore traffic.
+- `503 RATE_LIMIT_UNAVAILABLE`: Redis could not enforce a security-sensitive distributed limit (`otpRequest`, `otpVerify`, `paymentMutation`, `codRemittanceVerification`, `pricingCouponReturn`). Check Redis connectivity and latency (`runbooks/02-redis-outage.md`); do not disable the fail-closed route policy to restore traffic.
 - `X-RateLimit-Status: unavailable`: Redis is unavailable for the general availability guard, which is intentionally fail-open. Sensitive endpoint guards still reject requests if their distributed check fails.
 - Check `TRUST_PROXY_CIDRS` against the actual ingress peer addresses. If unset, `X-Forwarded-For` is ignored and rate limiting uses the direct peer address.
 
@@ -58,5 +58,11 @@ All system logs must sanitize authorization headers and sensitive payload fields
 - **`409 QUOTE_ALREADY_USED` / `PRICE_CHANGED` / `QUOTE_EXPIRED`:** Quotes are single-use (`pricing_calculation_snapshots.converted_at`) and ownership-checked (`403 QUOTE_ACCESS_DENIED`). Re-fetch `/api/v1/pricing/quote` and retry with a fresh `Idempotency-Key`.
 - **`422 TAX_RULE_NOT_FOUND` / `UNVERIFIED_TAX_CLASSIFICATION`:** Fail-closed guard indicating missing active rows in `statutory_tax_rules` (`DELIVERY_GST` / `HANDLING_GST`) or unverified `products.is_tax_classification_verified`. Configure statutory rules via SQL migration/seed — never hardcode rates.
 - **`409 RETURN_QC_IN_PROGRESS`:** A 3-phase QC refund is currently `PROCESSING` for that return. Wait or inspect `refunds` by `order_returns.refund_id`; safe retry with the same returnId reuses a `COMPLETED` refund without double-refunding.
-- **Check `14E–14J` (`ORDER_INVOICE_TOTAL_DRIFT`, `INVOICE_LINE_ITEMS_DRIFT`, `CREDIT_NOTE_INTEGRITY_DRIFT`, `COA_5040_SUBSIDY_DRIFT`, `UNBALANCED_JOURNAL_BATCH`):** Reconciliation is strictly read-only. Never mutate historical GL or credit-note rows directly; post an authorized adjusting entry or resolve after reviewing `reconciliation_discrepancies`.
+- **Check `14E–14J` (`ORDER_INVOICE_TOTAL_DRIFT`, `INVOICE_LINE_ITEMS_DRIFT`, `CREDIT_NOTE_INTEGRITY_DRIFT`, `COA_5040_SUBSIDY_DRIFT`, `UNBALANCED_JOURNAL_BATCH`):** Reconciliation is strictly read-only (`getReportingPool()`). Never mutate historical GL or credit-note rows directly; post an authorized adjusting entry or resolve after reviewing `reconciliation_discrepancies`.
 
+## 6. Least-Privilege Roles, Observability, Backup/Restore & DPDP Diagnostics (Sprint 16.2)
+
+- **`42501 permission denied` on `qcom_internal` or DDL in runtime API:** Expected if accidental DDL or unauthorized access to `qcom_internal.security_privilege_canary` / `schema_migrations` occurs under `qcom_app_runtime`. Run schema migrations solely using `DATABASE_MIGRATION_URL` (`qcom_migrator`) and re-run `npm --prefix QCOM/backend run db:roles:provision` after new migrations.
+- **Observability & Runbook Triage:** Query `GET /api/v1/admin/observability/metrics` and `GET /api/v1/admin/observability/alerts` (Admin Bearer required). Follow the returned `runbooks/01-*.md` through `runbooks/10-*.md` guide for each active alert.
+- **`409 ERASURE_BLOCKED_ACTIVE_LIABILITIES`:** User requested `POST /api/v1/profile/erasure` (`DELETE /api/v1/profile`) while having open in-flight orders or unsettled rider COD cash liabilities (`floating_cash_balance > 0` or open `cod_remittances`). Clear order/COD custody before retrying erasure.
+- **Database Backup / Restore Drill (`npm --prefix QCOM/backend run db:backup:verify`):** Automatically uses matching PostgreSQL 16 Docker binary when present (`PG_DOCKER_CONTAINER`), checks SHA-256 + `pg_restore --list`, and verifies row count parity across critical financial tables.

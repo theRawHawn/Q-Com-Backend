@@ -2,7 +2,8 @@
 
 **Engine Requirement:** PostgreSQL 16+  
 **Migration Tool:** Custom Idempotent Advisory-Locked Migrator (`scripts/migrate.ts`)  
-**Migrations Applied:** 001 through 032 (Verified & Tested)  
+**Migrations Applied:** 001 through 033 (Verified & Tested)  
+**Least-Privilege Role Architecture:** `qcom_migrator` (DDL owner), `qcom_app_runtime` (DML runtime), `qcom_readonly` (Read-only reporting)  
 
 ---
 
@@ -42,6 +43,7 @@
 | **030** | `030_sprint15_9_cod_cash_accountability.sql` | `cod_collections` (1:1 per COD order), `cod_remittances` with DB `CHECK` separation of duties (`submitted_by <> received_by <> verified_by`), `cod_remittance_allocations`, `cod_cash_disputes`, `riders.cod_restricted` & ceiling override columns, and COA accounts `1050`, `2080`, `5030` |
 | **031** | `031_sprint16_0_pricing_gst_coupons_promotions.sql` | `indian_states` (37 state/UT codes), `pricing_calculation_snapshots` & `seller_product_tax` extensions, `promotions`, `promotion_applications`, `coupon_redemptions` (`RESERVED`/`REDEEMED`/`RELEASED`/`REVERSED`), `carts`, `cart_items`, `credit_notes`, `credit_note_line_items`, COA `5040` (`Platform Promotion Subsidy`), `products.pricing_mode`/`cess_rate_percent`/`tax_category`/`is_tax_classification_verified`, `merchants.state_code`, `orders` Place of Supply & price-drift columns, `gst_invoices` honest `irn` (`NULL` default) & `e_invoicing_status` |
 | **032** | `032_sprint16_1_financial_integrity_remediation.sql` | `pricing_calculation_snapshots.converted_at` + `idx_snapshots_order_converted`, `order_settlement_allocations.reversed_platform_subsidy` (`CHECK >= 0`), unique partial index `uq_credit_notes_return_type` (`return_id, credit_note_type`), DB ceiling constraints `chk_coupons_usage_within_limit`, `chk_promotions_usage_within_limit`, and `chk_order_items_refund_qty_bound` |
+| **033** | `033_sprint16_2_operational_resilience.sql` | DPDP columns (`users.deleted_at`, `anonymized_at`, `deletion_reason`), `user_privacy_consents`, `user_privacy_consent_history`, `user_erasure_requests` (`anonymized_fields JSONB`), `idx_outbox_status_next_attempt`, `qcom_internal.security_privilege_canary`, `REVOKE CREATE ON SCHEMA public FROM PUBLIC`, and idempotent least-privilege grants for `qcom_app_runtime`/`qcom_readonly` |
 
 ---
 
@@ -66,4 +68,8 @@
    `cod_collections` enforces `UNIQUE (order_id)` and `allocated_amount + cleared_amount <= collected_amount`. `cod_remittances` enforces `chk_cod_remit_receiver_not_submitter`, `chk_cod_remit_verifier_not_submitter`, and `chk_cod_remit_verifier_not_receiver` at the database layer alongside partial idempotency uniqueness `uq_cod_remittances_idempotency`. `cod_cash_disputes` enforces single open shortage/excess dispute per remittance (`uq_cod_disputes_remit_type_open`).
 8. **Pricing Snapshot Immutability, Coupon Slot Integrity & GST Credit Notes (Migrations 031 & 032):**  
    `coupons` and `promotions` enforce `usage_limit IS NULL OR usage_count <= usage_limit` (`chk_coupons_usage_within_limit` / `chk_promotions_usage_within_limit`) and `usage_count >= 0`, mutated atomically under `users FOR UPDATE` + row-level coupon/promotion locks with `coupon_redemptions` (`RESERVED` -> `REDEEMED` / `RELEASED` / `REVERSED`). `order_items` enforces `refunded_quantity >= 0 AND refunded_quantity <= quantity` (`chk_order_items_refund_qty_bound`). `credit_notes` enforces `UNIQUE (return_id, credit_note_type) WHERE return_id IS NOT NULL` (`uq_credit_notes_return_type`). `pricing_calculation_snapshots` enforces single-use conversion via `converted_at` + ownership/merchant matching, and `order_settlement_allocations.reversed_platform_subsidy` tracks COA `5040` unwinding on returns.
+9. **Least-Privilege PostgreSQL Roles & Internal Schema Isolation (Migration 033 + `provision-db-roles.ts`):**  
+   Production connections separate `DATABASE_MIGRATION_URL` (`qcom_migrator` — schema owner), `DATABASE_URL` (`qcom_app_runtime` — `NOSUPERUSER`, DML-only on `public` with `DELETE` denied on `general_ledger_entries`, `ledger_journal_batches`, `seller_ledgers`, `rider_ledgers`, `orders`, `invoices`, `credit_notes`, `audit_logs`, zero DDL on `public`, and denied access to `qcom_internal` & `schema_migrations`), and `DATABASE_REPORTING_URL` (`qcom_readonly` — `SELECT`-only excluding `users` secret columns and `otp_challenges`/`auth_sessions`/`refresh_tokens`/`webhook_events`). Real PostgreSQL 16 integration verifies `LEDGER_IMMUTABLE` triggers cannot be bypassed by `qcom_app_runtime`.
+10. **DPDP Consent Ledger & Financial-Safe Erasure Schema (Migration 033):**  
+   `user_privacy_consents` and immutable `user_privacy_consent_history` record granular consent opt-in/opt-out transitions (`ORDER_FULFILLMENT`, `PROMOTIONAL_MARKETING`, `ANALYTICS_OPTIMIZATION`), while `user_erasure_requests` audits anonymization runs without violating statutory GST order/invoice/GL retention.
 

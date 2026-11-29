@@ -1,10 +1,43 @@
 import { Redis } from 'ioredis';
 import { randomUUID } from 'node:crypto';
-import { env } from '../config/env.js';
+import { env, sanitizeConnectionString } from '../config/env.js';
 
 let redisClient: Redis | null = null;
 let redisSubscriberClient: Redis | null = null;
 let isRedisConnected = false;
+
+export const REDIS_FAILURE_MATRIX = {
+  readThroughCache: {
+    policy: 'FAIL_OPEN_DB_FALLBACK',
+    authoritativeSource: 'PostgreSQL',
+    behaviorWhenDown: 'Treat read as cache miss, query PostgreSQL directly; skip cache writes.',
+  },
+  bloomFilterPreCheck: {
+    policy: 'FAIL_OPEN_DB_FALLBACK',
+    authoritativeSource: 'PostgreSQL',
+    behaviorWhenDown: 'Multi-instance Bloom sync skips Pub/Sub; local Bloom + PostgreSQL remains authoritative.',
+  },
+  generalRateLimiting: {
+    policy: 'FAIL_OPEN_WITH_HEADER',
+    authoritativeSource: 'Redis',
+    behaviorWhenDown: 'Permit non-critical catalog/general traffic with X-RateLimit-Status: unavailable.',
+  },
+  sensitiveAuthPaymentRateLimiting: {
+    policy: 'FAIL_CLOSED_503',
+    authoritativeSource: 'Redis',
+    behaviorWhenDown: 'Reject OTP/auth/checkout/payment/admin/COD-remittance/webhook mutations with 503 + Retry-After: 3.',
+  },
+  distributedLocksAndCounters: {
+    policy: 'FAIL_CLOSED_PRODUCTION',
+    authoritativeSource: 'Redis + PostgreSQL Row Locks',
+    behaviorWhenDown: 'In-memory locks prohibited in production; financial correctness preserved by PostgreSQL FOR UPDATE locks.',
+  },
+  websocketPubSubAndGps: {
+    policy: 'FAIL_OPEN_EPHEMERAL',
+    authoritativeSource: 'PostgreSQL Sessions & Trips',
+    behaviorWhenDown: 'WS handshake and session revocation fall back to authoritative PostgreSQL auth_sessions; ephemeral GPS/cross-instance fanout degrades gracefully.',
+  },
+} as const;
 
 /**
  * High-performance in-memory fallback store strictly intended for local development,
@@ -169,11 +202,12 @@ export function getRedisClient(): Redis | null {
         },
         enableReadyCheck: true,
         connectTimeout: env.NODE_ENV === 'production' ? 5000 : 2000,
+        commandTimeout: env.NODE_ENV === 'production' ? 3000 : 2000,
       });
 
       redisClient.on('connect', () => {
         isRedisConnected = true;
-        console.log('[Redis] Ephemeral cache connected to:', env.REDIS_URL);
+        console.log('[Redis] Ephemeral cache connected to:', sanitizeConnectionString(env.REDIS_URL));
       });
 
       redisClient.on('error', (err: any) => {

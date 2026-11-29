@@ -1,5 +1,29 @@
 import { getPool, transaction } from '../../database/connection.js';
-import { CustomerProfile, SavedGstinRecord, SavedAddressRecord } from './customerTypes.js';
+import {
+  CustomerProfile,
+  SavedGstinRecord,
+  SavedAddressRecord,
+  PrivacyConsentPurpose,
+  PrivacyConsentRecord,
+  DpdpDataExportBundle,
+  DpdpErasureResult,
+} from './customerTypes.js';
+import { recordAuditEvent } from '../audit/auditService.js';
+import { realtimeGateway } from '../realtime/websocketServer.js';
+
+const ALL_CONSENT_PURPOSES: PrivacyConsentPurpose[] = [
+  'ORDER_FULFILLMENT',
+  'DELIVERY_COMMUNICATION',
+  'PROMOTIONAL_MARKETING',
+  'ANALYTICS_OPTIMIZATION',
+];
+
+const DEFAULT_CONSENTS: Record<PrivacyConsentPurpose, boolean> = {
+  ORDER_FULFILLMENT: true,
+  DELIVERY_COMMUNICATION: true,
+  PROMOTIONAL_MARKETING: false,
+  ANALYTICS_OPTIMIZATION: false,
+};
 
 export class CustomerService {
   /**
@@ -240,6 +264,415 @@ export class CustomerService {
       savedGstin: saved,
       allSavedGstins: allGstins,
     };
+  }
+
+  /**
+   * Retrieves current DPDP privacy consent states and consent history for the user.
+   */
+  public async getPrivacyConsents(userId: string): Promise<{
+    consents: PrivacyConsentRecord[];
+    history: Array<{
+      purpose: string;
+      granted: boolean;
+      consentVersion: string;
+      source: string;
+      createdAt: string;
+    }>;
+  }> {
+    const pool = getPool();
+    const res = await pool.query(
+      `SELECT purpose, granted, consent_version, source, updated_at
+       FROM user_privacy_consents
+       WHERE user_id = $1`,
+      [userId]
+    );
+    const byPurpose = new Map<string, any>();
+    for (const row of res.rows) {
+      byPurpose.set(row.purpose, row);
+    }
+
+    const consents: PrivacyConsentRecord[] = ALL_CONSENT_PURPOSES.map((purpose) => {
+      const existing = byPurpose.get(purpose);
+      return {
+        purpose,
+        granted: existing ? Boolean(existing.granted) : DEFAULT_CONSENTS[purpose],
+        consentVersion: existing?.consent_version || '1.0',
+        source: existing?.source || 'DEFAULT_POLICY',
+        updatedAt: existing?.updated_at ? new Date(existing.updated_at).toISOString() : null,
+      };
+    });
+
+    const histRes = await pool.query(
+      `SELECT purpose, granted, consent_version, source, created_at
+       FROM user_privacy_consent_history
+       WHERE user_id = $1
+       ORDER BY created_at DESC
+       LIMIT 50`,
+      [userId]
+    );
+
+    return {
+      consents,
+      history: histRes.rows.map((h) => ({
+        purpose: h.purpose,
+        granted: Boolean(h.granted),
+        consentVersion: h.consent_version,
+        source: h.source,
+        createdAt: h.created_at instanceof Date ? h.created_at.toISOString() : String(h.created_at),
+      })),
+    };
+  }
+
+  /**
+   * Updates granular DPDP privacy consents with append-only history and notification sync.
+   */
+  public async updatePrivacyConsents(
+    userId: string,
+    updates: Partial<Record<PrivacyConsentPurpose, boolean>>,
+    meta: { source?: string; consentVersion?: string; ipAddress?: string; userAgent?: string } = {}
+  ): Promise<PrivacyConsentRecord[]> {
+    const source = meta.source || 'APP_PROFILE';
+    const consentVersion = meta.consentVersion || '1.0';
+
+    await transaction(async (client) => {
+      for (const purpose of ALL_CONSENT_PURPOSES) {
+        const val = updates[purpose];
+        if (typeof val !== 'boolean') continue;
+
+        await client.query(
+          `INSERT INTO user_privacy_consents
+             (user_id, purpose, granted, consent_version, source, ip_address, user_agent, created_at, updated_at)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, NOW(), NOW())
+           ON CONFLICT (user_id, purpose) DO UPDATE SET
+             granted = EXCLUDED.granted,
+             consent_version = EXCLUDED.consent_version,
+             source = EXCLUDED.source,
+             ip_address = EXCLUDED.ip_address,
+             user_agent = EXCLUDED.user_agent,
+             updated_at = NOW()`,
+          [userId, purpose, val, consentVersion, source, meta.ipAddress || null, meta.userAgent || null]
+        );
+
+        await client.query(
+          `INSERT INTO user_privacy_consent_history
+             (user_id, purpose, granted, consent_version, source, ip_address, created_at)
+           VALUES ($1, $2, $3, $4, $5, $6, NOW())`,
+          [userId, purpose, val, consentVersion, source, meta.ipAddress || null]
+        );
+
+        if (purpose === 'PROMOTIONAL_MARKETING') {
+          await client.query(
+            `INSERT INTO notification_preferences (user_id, promotional_enabled, updated_at)
+             VALUES ($1, $2, NOW())
+             ON CONFLICT (user_id) DO UPDATE SET
+               promotional_enabled = EXCLUDED.promotional_enabled,
+               updated_at = NOW()`,
+            [userId, val]
+          ).catch(() => {});
+        }
+      }
+    });
+
+    await recordAuditEvent({
+      actorId: userId,
+      actorType: 'USER',
+      action: 'DPDP_CONSENT_UPDATED',
+      entityType: 'USER_PRIVACY_CONSENTS',
+      entityId: userId,
+      newState: updates,
+      ipAddress: meta.ipAddress,
+      userAgent: meta.userAgent,
+    });
+
+    const latest = await this.getPrivacyConsents(userId);
+    return latest.consents;
+  }
+
+  /**
+   * Produces a DPDP portable personal-data export bundle for the authenticated user.
+   */
+  public async exportUserData(userId: string): Promise<DpdpDataExportBundle> {
+    const profile = await this.getProfile(userId);
+    if (!profile) {
+      throw new Error('USER_NOT_FOUND');
+    }
+
+    const pool = getPool();
+    const addrRes = await pool.query(
+      `SELECT id, user_id, address, landmark, floor_unit, gate_code,
+              site_contact_name, site_phone, trade_type, job_tag,
+              latitude, longitude, accessible_entrance_latitude, accessible_entrance_longitude,
+              dropoff_instructions, created_at
+       FROM saved_addresses
+       WHERE user_id = $1
+       ORDER BY created_at DESC`,
+      [userId]
+    );
+    const savedAddresses: SavedAddressRecord[] = addrRes.rows.map((a) => ({
+      id: a.id,
+      userId: a.user_id,
+      address: a.address,
+      landmark: a.landmark || undefined,
+      floorUnit: a.floor_unit || undefined,
+      gateCode: a.gate_code || undefined,
+      siteContactName: a.site_contact_name,
+      sitePhone: a.site_phone,
+      tradeType: a.trade_type || undefined,
+      jobTag: a.job_tag || undefined,
+      latitude: Number(a.latitude),
+      longitude: Number(a.longitude),
+      accessibleEntranceLatitude: a.accessible_entrance_latitude != null ? Number(a.accessible_entrance_latitude) : undefined,
+      accessibleEntranceLongitude: a.accessible_entrance_longitude != null ? Number(a.accessible_entrance_longitude) : undefined,
+      dropoffInstructions: a.dropoff_instructions || undefined,
+      createdAt: a.created_at instanceof Date ? a.created_at.toISOString() : String(a.created_at),
+    }));
+
+    const ordersRes = await pool.query(
+      `SELECT id, order_number, status, total_amount, payment_method, placed_at
+       FROM orders
+       WHERE user_id = $1
+       ORDER BY placed_at DESC
+       LIMIT 100`,
+      [userId]
+    );
+    const { consents } = await this.getPrivacyConsents(userId);
+
+    return {
+      exportedAt: new Date().toISOString(),
+      legalRetentionNotice:
+        'Under Indian GST, Income Tax, and Companies Act statutory retention obligations, issued tax invoices, credit notes, financial ledger journals, and COD settlement records are retained even after personal-profile anonymization.',
+      profile,
+      savedAddresses,
+      savedGstins: profile.savedGstins || [],
+      consents,
+      ordersSummary: ordersRes.rows.map((o) => ({
+        orderId: o.id,
+        orderNumber: o.order_number,
+        status: o.status,
+        totalAmount: Number(o.total_amount),
+        paymentMethod: o.payment_method,
+        placedAt: o.placed_at instanceof Date ? o.placed_at.toISOString() : String(o.placed_at),
+      })),
+    };
+  }
+
+  /**
+   * Executes DPDP personal-data erasure/anonymization while preserving immutable statutory tax/ledger records.
+   * Blocks safely if user has open in-flight orders or unresolved COD cash liabilities.
+   */
+  public async requestAccountErasure(
+    userId: string,
+    options: { reason?: string; ipAddress?: string; userAgent?: string } = {}
+  ): Promise<DpdpErasureResult> {
+    const legalRetentionNotice =
+      'Personal profile identifiers and device tokens have been erased/anonymized; statutory GST invoices, credit notes, order financial summaries, and ledger entries are retained as mandated by Indian tax and accounting law.';
+
+    const outcome = await transaction(async (client) => {
+      const userCheck = await client.query(
+        `SELECT id, deleted_at, anonymized_at FROM users WHERE id = $1 FOR UPDATE`,
+        [userId]
+      );
+      if (userCheck.rows.length === 0) {
+        throw new Error('USER_NOT_FOUND');
+      }
+
+      const userOrdersRes = await client.query(
+        `SELECT id, status FROM orders WHERE user_id = $1`,
+        [userId]
+      );
+      const activeOrders = userOrdersRes.rows.filter(
+        (o: any) => !['delivered', 'cancelled', 'returned', 'refunded'].includes(String(o.status))
+      ).length;
+      if (activeOrders > 0) {
+        const blockedReason = `ACTIVE_ORDERS_PRESENT: ${activeOrders} in-flight order(s) must finish or be cancelled before erasure.`;
+        const reqRes = await client.query(
+          `INSERT INTO user_erasure_requests
+             (user_id, status, reason, blocked_reason, retained_financial_record_count, anonymized_fields, requested_ip)
+           VALUES ($1, 'BLOCKED_ACTIVE_LIABILITIES', $2, $3, 0, '[]'::jsonb, $4)
+           RETURNING id`,
+          [userId, options.reason || 'USER_REQUESTED_ERASURE', blockedReason, options.ipAddress || null]
+        );
+        return {
+          requestId: reqRes.rows[0].id as string,
+          status: 'BLOCKED_ACTIVE_LIABILITIES' as const,
+          blockedReason,
+          retainedFinancialRecordCount: 0,
+          anonymizedFields: [],
+          revokedSessionsCount: 0,
+          legalRetentionNotice,
+        };
+      }
+
+      // Check linked rider COD liabilities if user is also a delivery partner
+      const riderRes = await client.query(
+        `SELECT id, floating_cash_balance FROM riders WHERE user_id = $1 FOR UPDATE`,
+        [userId]
+      ).catch(() => ({ rows: [] as any[] }));
+
+      if (riderRes.rows.length > 0) {
+        const rider = riderRes.rows[0];
+        const floatingCash = Number(rider.floating_cash_balance || 0);
+        const riderRemitRes = await client.query(
+          `SELECT status FROM cod_remittances WHERE rider_id = $1`,
+          [rider.id]
+        ).catch(() => ({ rows: [] as any[] }));
+        const openRemits = riderRemitRes.rows.filter((r: any) =>
+          ['SUBMITTED', 'RECEIVED', 'VERIFICATION_PENDING', 'DISPUTED'].includes(String(r.status))
+        ).length;
+
+        if (floatingCash > 0 || openRemits > 0) {
+          const blockedReason = `UNRESOLVED_COD_LIABILITIES: floatingCash=${floatingCash.toFixed(2)}, openRemittances=${openRemits}. Settle COD cash before erasure.`;
+          const reqRes = await client.query(
+            `INSERT INTO user_erasure_requests
+               (user_id, status, reason, blocked_reason, retained_financial_record_count, anonymized_fields, requested_ip)
+             VALUES ($1, 'BLOCKED_ACTIVE_LIABILITIES', $2, $3, 0, '[]'::jsonb, $4)
+             RETURNING id`,
+            [userId, options.reason || 'USER_REQUESTED_ERASURE', blockedReason, options.ipAddress || null]
+          );
+          return {
+            requestId: reqRes.rows[0].id as string,
+            status: 'BLOCKED_ACTIVE_LIABILITIES' as const,
+            blockedReason,
+            retainedFinancialRecordCount: 0,
+            anonymizedFields: [],
+            revokedSessionsCount: 0,
+            legalRetentionNotice,
+          };
+        }
+      }
+
+      // Count statutory records strictly preserved under tax/ledger retention laws
+      const orderIds = userOrdersRes.rows.map((o: any) => o.id);
+      let invoicesCount = 0;
+      if (orderIds.length > 0) {
+        const invoicesRes = await client.query(
+          `SELECT id FROM invoices WHERE order_id = ANY($1::uuid[])`,
+          [orderIds]
+        ).catch(() => ({ rows: [] as any[] }));
+        invoicesCount = invoicesRes.rows.length;
+      }
+      const retainedFinancialRecordCount = userOrdersRes.rows.length + invoicesCount;
+
+      const anonymizedPhone = `DEL-${userId.replace(/-/g, '').slice(0, 15)}`;
+      const anonymizedFields = [
+        'users.name',
+        'users.phone',
+        'users.email',
+        'users.pan_number',
+        'saved_addresses',
+        'saved_gstins',
+        'user_device_tokens',
+      ];
+
+      await client.query(
+        `UPDATE users
+         SET name = 'Deleted User',
+             phone = $2,
+             email = NULL,
+             pan_number = NULL,
+             is_phone_verified = FALSE,
+             is_suspended = TRUE,
+             suspension_reason = 'DPDP_USER_ERASURE',
+             deleted_at = COALESCE(deleted_at, NOW()),
+             anonymized_at = NOW(),
+             deletion_reason = $3,
+             updated_at = NOW()
+         WHERE id = $1`,
+        [userId, anonymizedPhone, options.reason || 'USER_REQUESTED_DPDP_ERASURE']
+      );
+
+      await client.query(`DELETE FROM saved_addresses WHERE user_id = $1`, [userId]);
+      await client.query(`DELETE FROM saved_gstins WHERE user_id = $1`, [userId]);
+      await client.query(
+        `DELETE FROM cart_items WHERE cart_id IN (SELECT id FROM carts WHERE user_id = $1)`,
+        [userId]
+      ).catch(() => {});
+      await client.query(`DELETE FROM carts WHERE user_id = $1`, [userId]).catch(() => {});
+      await client.query(
+        `UPDATE user_device_tokens SET is_active = FALSE WHERE user_id = $1`,
+        [userId]
+      ).catch(() => {});
+      await client.query(
+        `UPDATE user_privacy_consents SET granted = FALSE, updated_at = NOW() WHERE user_id = $1`,
+        [userId]
+      );
+      await client.query(
+        `UPDATE notification_preferences
+         SET push_enabled = FALSE, transactional_enabled = FALSE, delivery_enabled = FALSE, promotional_enabled = FALSE, updated_at = NOW()
+         WHERE user_id = $1`,
+        [userId]
+      ).catch(() => {});
+
+      const revSessRes = await client.query(
+        `UPDATE auth_sessions
+         SET status = 'REVOKED', revoked_at = NOW()
+         WHERE user_id = $1 AND status = 'ACTIVE'
+         RETURNING id`,
+        [userId]
+      );
+      await client.query(
+        `UPDATE refresh_tokens
+         SET is_revoked = TRUE, revoked_at = NOW()
+         WHERE user_id = $1 AND is_revoked = FALSE`,
+        [userId]
+      );
+
+      const reqRes = await client.query(
+        `INSERT INTO user_erasure_requests
+           (user_id, status, reason, retained_financial_record_count, anonymized_fields, requested_ip, completed_at)
+         VALUES ($1, 'COMPLETED', $2, $3, $4::jsonb, $5, NOW())
+         RETURNING id, completed_at`,
+        [
+          userId,
+          options.reason || 'USER_REQUESTED_DPDP_ERASURE',
+          retainedFinancialRecordCount,
+          JSON.stringify(anonymizedFields),
+          options.ipAddress || null,
+        ]
+      );
+
+      return {
+        requestId: reqRes.rows[0].id as string,
+        status: 'COMPLETED' as const,
+        retainedFinancialRecordCount,
+        anonymizedFields,
+        revokedSessionsCount: revSessRes.rows.length,
+        completedAt: reqRes.rows[0].completed_at instanceof Date
+          ? reqRes.rows[0].completed_at.toISOString()
+          : new Date().toISOString(),
+        legalRetentionNotice,
+      };
+    });
+
+    if (outcome.status === 'COMPLETED') {
+      realtimeGateway.handleUserLogoutAll(userId);
+      await recordAuditEvent({
+        actorId: userId,
+        actorType: 'USER',
+        action: 'DPDP_ACCOUNT_ERASURE_COMPLETED',
+        entityType: 'USER_ERASURE_REQUEST',
+        entityId: outcome.requestId,
+        newState: {
+          retainedFinancialRecordCount: outcome.retainedFinancialRecordCount,
+          revokedSessionsCount: outcome.revokedSessionsCount,
+        },
+        ipAddress: options.ipAddress,
+        userAgent: options.userAgent,
+      });
+    } else {
+      await recordAuditEvent({
+        actorId: userId,
+        actorType: 'USER',
+        action: 'DPDP_ACCOUNT_ERASURE_BLOCKED',
+        entityType: 'USER_ERASURE_REQUEST',
+        entityId: outcome.requestId,
+        newState: { blockedReason: outcome.blockedReason },
+        ipAddress: options.ipAddress,
+        userAgent: options.userAgent,
+      });
+    }
+
+    return outcome;
   }
 }
 

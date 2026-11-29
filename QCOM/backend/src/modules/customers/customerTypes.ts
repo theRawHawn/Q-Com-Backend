@@ -47,3 +47,45 @@ export interface SavedAddressRecord {
   dropoffInstructions?: string;
   createdAt: string;
 }
+
+export type PrivacyConsentPurpose =
+  | 'ORDER_FULFILLMENT'
+  | 'DELIVERY_COMMUNICATION'
+  | 'PROMOTIONAL_MARKETING'
+  | 'ANALYTICS_OPTIMIZATION';
+
+export interface PrivacyConsentRecord {
+  purpose: PrivacyConsentPurpose;
+  granted: boolean;
+  consentVersion: string;
+  source: string;
+  updatedAt: string | null;
+}
+
+export interface DpdpDataExportBundle {
+  exportedAt: string;
+  legalRetentionNotice: string;
+  profile: CustomerProfile;
+  savedAddresses: SavedAddressRecord[];
+  savedGstins: SavedGstinRecord[];
+  consents: PrivacyConsentRecord[];
+  ordersSummary: Array<{
+    orderId: string;
+    orderNumber: string;
+    status: string;
+    totalAmount: number;
+    paymentMethod: string;
+    placedAt: string;
+  }>;
+}
+
+export interface DpdpErasureResult {
+  requestId: string;
+  status: 'COMPLETED' | 'BLOCKED_ACTIVE_LIABILITIES';
+  blockedReason?: string;
+  retainedFinancialRecordCount: number;
+  anonymizedFields: string[];
+  revokedSessionsCount: number;
+  completedAt?: string;
+  legalRetentionNotice: string;
+}

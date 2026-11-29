@@ -3,6 +3,7 @@ import { getPool } from '../database/connection.js';
 import { verifyAccessToken } from '../modules/auth/jwt.js';
 import { rbacService, UserAuthContext } from '../modules/rbac/rbacService.js';
 import { recordAuditEvent } from '../modules/audit/auditService.js';
+import { metricsService } from '../modules/observability/metricsService.js';
 
 // Helper to detect database connection/availability failures
 function isDatabaseUnavailable(err: any): boolean {
@@ -159,6 +160,7 @@ export async function authenticate(req: Request, res: Response, next: NextFuncti
       return;
     }
 
+    metricsService.recordAuthFailure();
     res.status(401).json({
       success: false,
       error: 'INVALID_TOKEN',

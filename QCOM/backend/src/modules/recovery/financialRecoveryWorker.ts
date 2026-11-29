@@ -10,11 +10,13 @@ import { transitionPaymentIntentState } from '../payments/paymentStateMachine.js
 import { paymentLogger } from '../payments/paymentLogger.js';
 import { paymentReconciliationService } from '../reconciliation/paymentReconciliationService.js';
 import { codCashAccountabilityService } from '../settlements/codCashAccountabilityService.js';
+import { calculateFullJitterDelay } from '../resilience/retryPolicy.js';
+import { metricsService } from '../observability/metricsService.js';
 
-function computeWorkerBackoff(attempts: number): Date {
+export function computeWorkerBackoff(attempts: number): Date {
   const exp = Math.min(Math.max(attempts, 1), 8);
-  const delaySec = Math.min(1800, 15 * Math.pow(2, exp - 1));
-  return new Date(Date.now() + delaySec * 1000);
+  const delayMs = Math.max(5000, calculateFullJitterDelay(exp, 15000, 1800000));
+  return new Date(Date.now() + delayMs);
 }
 
 export interface RecoveryWorkerOptions {
@@ -190,6 +192,7 @@ export class FinancialRecoveryWorker {
         await this.recoverRefunds(summary);
       } catch (err: any) {
         this.stats.errors++;
+        metricsService.recordWorkerFailure();
         summary.errors.push(`Refund recovery error: ${err.message}`);
         console.error('[FinancialRecoveryWorker] Refund recovery cycle error:', err.message);
       }
@@ -199,6 +202,7 @@ export class FinancialRecoveryWorker {
         await this.recoverSellerPayouts(summary);
       } catch (err: any) {
         this.stats.errors++;
+        metricsService.recordWorkerFailure();
         summary.errors.push(`Seller payout recovery error: ${err.message}`);
         console.error('[FinancialRecoveryWorker] Seller payout recovery cycle error:', err.message);
       }
@@ -208,6 +212,7 @@ export class FinancialRecoveryWorker {
         await this.recoverRiderPayouts(summary);
       } catch (err: any) {
         this.stats.errors++;
+        metricsService.recordWorkerFailure();
         summary.errors.push(`Rider payout recovery error: ${err.message}`);
         console.error('[FinancialRecoveryWorker] Rider payout recovery cycle error:', err.message);
       }
@@ -217,6 +222,7 @@ export class FinancialRecoveryWorker {
         await this.recoverPendingPayments(summary);
       } catch (err: any) {
         this.stats.errors++;
+        metricsService.recordWorkerFailure();
         summary.errors.push(`Payment recovery error: ${err.message}`);
         console.error('[FinancialRecoveryWorker] Payment recovery cycle error:', err.message);
       }
@@ -226,6 +232,7 @@ export class FinancialRecoveryWorker {
         await this.monitorCodRemittancesAndOverrides(summary);
       } catch (err: any) {
         this.stats.errors++;
+        metricsService.recordWorkerFailure();
         summary.errors.push(`COD monitoring error: ${err.message}`);
         console.error('[FinancialRecoveryWorker] COD monitoring cycle error:', err.message);
       }

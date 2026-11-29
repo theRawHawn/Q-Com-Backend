@@ -86,12 +86,13 @@ export class RbacService {
 
     // 1. Fetch User Record
     const userRes = await runner.query(
-      `SELECT id, phone, name, email, account_type, is_suspended, suspension_reason 
+      `SELECT id, phone, name, email, account_type, is_suspended, suspension_reason, deleted_at, anonymized_at 
        FROM users WHERE id = $1`,
       [userId]
     );
     if (userRes.rows.length === 0) return null;
     const user = userRes.rows[0];
+    const isErased = Boolean(user.deleted_at || user.anonymized_at);
 
     // 2. Concurrently fetch roles, permissions, store staff, merchant ownership, and rider profile
     const [roles, permissions, staffRes, merchRes, riderRes] = await Promise.all([
@@ -135,8 +136,8 @@ export class RbacService {
       name: user.name,
       email: user.email,
       accountType: user.account_type || 'individual',
-      isSuspended: Boolean(user.is_suspended),
-      suspensionReason: user.suspension_reason,
+      isSuspended: Boolean(user.is_suspended || isErased),
+      suspensionReason: isErased ? (user.suspension_reason || 'Account deleted/erased') : user.suspension_reason,
       roles,
       permissions,
       merchantIds,
