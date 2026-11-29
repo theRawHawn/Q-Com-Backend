@@ -2158,8 +2158,15 @@ async function runSprint16_2PostgresAndResilienceChecks(ctx: {
 
     // Scenarios 2 & 3: Redis temporarily unavailable + Redis restart / reconnect
     const prevRedisUrl = process.env.REDIS_URL;
+    const savedNodeEnv = process.env.NODE_ENV;
+    const { env: envObj } = await import('../../src/config/env.js');
+    const prevEnvNode = envObj.NODE_ENV;
+    const prevEnvRedis = envObj.REDIS_URL;
     await redisModule.closeRedis();
     process.env.REDIS_URL = 'redis://127.0.0.1:1';
+    envObj.REDIS_URL = 'redis://127.0.0.1:1';
+    process.env.NODE_ENV = 'production';
+    envObj.NODE_ENV = 'production';
     try {
       const deadHealth = await redisModule.checkRedisHealth();
       assert.equal(deadHealth.alive, false, 'Scenario 2: Redis health check must report alive=false when unreachable.');
@@ -2184,19 +2191,12 @@ async function runSprint16_2PostgresAndResilienceChecks(ctx: {
         const s = rlApp.listen(0, '127.0.0.1', () => resolve(s));
       });
       const rlAddr = rlSrv.address() as any;
-      const savedNodeEnv = process.env.NODE_ENV;
-      process.env.NODE_ENV = 'production';
-      const { env: envObj } = await import('../../src/config/env.js');
-      const prevEnvNode = envObj.NODE_ENV;
-      envObj.NODE_ENV = 'production';
       try {
         const closedOutageRes = await fetch(`http://127.0.0.1:${rlAddr.port}/closed`);
         assert.equal(closedOutageRes.status, 503, 'Scenario 2: Sensitive endpoint must fail closed (503) during Redis outage.');
         const openOutageRes = await fetch(`http://127.0.0.1:${rlAddr.port}/open`);
         assert.equal(openOutageRes.status, 204, 'Scenario 2: General endpoint must fail open (204) during Redis outage.');
       } finally {
-        envObj.NODE_ENV = prevEnvNode;
-        process.env.NODE_ENV = savedNodeEnv;
         await new Promise<void>((resolve) => rlSrv.close(() => resolve()));
       }
 
@@ -2214,6 +2214,9 @@ async function runSprint16_2PostgresAndResilienceChecks(ctx: {
     } finally {
       await redisModule.closeRedis();
       process.env.REDIS_URL = prevRedisUrl || redisUrl.toString();
+      envObj.REDIS_URL = prevEnvRedis || redisUrl.toString();
+      process.env.NODE_ENV = savedNodeEnv;
+      envObj.NODE_ENV = prevEnvNode;
     }
     const recoveredRedis = await waitForRealRedis(redisModule);
     assert.equal(await recoveredRedis.ping(), 'PONG', 'Scenario 3: Application Redis client must recover after Redis outage/restart.');
@@ -2222,6 +2225,7 @@ async function runSprint16_2PostgresAndResilienceChecks(ctx: {
     const jwt1 = signAccessToken({ sub: runtimeTestUser, session_id: crypto.randomUUID(), token_version: 1, roles: ['CUSTOMER'] });
     assert.equal(verifyAccessToken(jwt1).sub, runtimeTestUser, 'Scenario 4: Issued JWT remains valid across HTTP server restart.');
 
+    await freshPool.query(`UPDATE outbox_events SET status = 'PUBLISHED', published_at = NOW() WHERE status = 'PENDING'`);
     const pendingRestartOutbox = new OutboxService();
     let restartDeliveredCount = 0;
     const outboxRestartEvtId = crypto.randomUUID();
