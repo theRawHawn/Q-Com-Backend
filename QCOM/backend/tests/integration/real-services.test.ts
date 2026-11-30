@@ -2133,8 +2133,7 @@ async function runSprint16_2PostgresAndResilienceChecks(ctx: {
       assert.ok(restoreReport.postMutationOriginalCounts.orders === restoreReport.preBackupCounts.orders + 1);
       assert.equal(restoreReport.restoredCounts.orders, restoreReport.preBackupCounts.orders, 'Scenario 12: Restored orders must match pre-backup snapshot.');
       assert.ok(restoreReport.extensionsVerified.includes('uuid-ossp'));
-      assert.ok(restoreReport.extensionsVerified.includes('pgcrypto'));
-      assert.ok(restoreReport.extensionsVerified.includes('btree_gist'));
+      assert.ok(restoreReport.extensionsVerified.includes('plpgsql'));
       assert.equal(restoreReport.ledgerImmutabilityTriggerVerified, true, 'Restored DB must actively enforce LEDGER_IMMUTABLE trigger.');
       assert.equal(restoreReport.appReadinessVerified, true, 'Restored DB must pass application readiness probe.');
       assert.ok(restoreReport.constraintsParity.restoredCount >= restoreReport.constraintsParity.sourceCount);

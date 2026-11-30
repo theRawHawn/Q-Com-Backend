@@ -13,7 +13,7 @@
 ## 1. Pre-Restore Safety Checklist
 1. **Verify Checksum & Dump Integrity First:** Never restore an unverified dump. `restore-postgres.sh` automatically enforces `sha256sum -c` (if `.sha256` exists) and `pg_restore --list`.
 2. **Isolate Application Traffic:** Drain API replicas (`SIGTERM` -> `/ready` `503 DRAINING`) and pause background workers (`outboxRelayer`, `financialRecoveryWorker`) before restoring or switching database endpoints.
-3. **Target Fresh Database:** Restore into a clean target database created with required extensions (`uuid-ossp`, `pgcrypto`) rather than overwriting a partially corrupted active schema.
+3. **Target Fresh Database:** Restore into a clean target database created with required extensions (`uuid-ossp`) rather than overwriting a partially corrupted active schema.
 
 ---
 

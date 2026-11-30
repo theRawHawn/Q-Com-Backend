@@ -11,7 +11,7 @@
 
 | Migration | File | Key Tables / Constraints |
 | :--- | :--- | :--- |
-| **001** | `001_enable_extensions.sql` | `uuid-ossp`, `pgcrypto`, `btree_gist` |
+| **001** | `001_enable_extensions.sql` | `uuid-ossp` (required; built-in PG16 `gen_random_uuid()`), optional `postgis` |
 | **002** | `002_create_users_and_auth.sql` | `users`, `roles`, `permissions`, `role_permissions`, `user_roles` |
 | **003** | `003_create_merchants_and_catalog.sql`| `merchants`, `merchant_stores`, `store_staff`, `products`, `store_inventory` |
 | **004** | `004_create_orders_and_trips.sql` | `orders`, `order_items`, `riders`, `delivery_trips` |

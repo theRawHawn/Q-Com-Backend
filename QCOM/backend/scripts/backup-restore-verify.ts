@@ -288,9 +288,12 @@ export async function executeBackupAndRestoreVerification(params: {
     }
 
     const restoredCatalog = await collectSchemaCatalogCounts(params.restorePool);
-    for (const requiredExt of ['uuid-ossp', 'pgcrypto', 'btree_gist']) {
-      if (!restoredCatalog.extensions.includes(requiredExt)) {
-        throw new Error(`Restored database missing required extension '${requiredExt}'.`);
+    if (!restoredCatalog.extensions.includes('uuid-ossp')) {
+      throw new Error(`Restored database missing required extension 'uuid-ossp'.`);
+    }
+    for (const sourceExt of sourceCatalog.extensions) {
+      if (!restoredCatalog.extensions.includes(sourceExt)) {
+        throw new Error(`Restored database missing source extension '${sourceExt}'.`);
       }
     }
     if (restoredCatalog.constraints < sourceCatalog.constraints) {
