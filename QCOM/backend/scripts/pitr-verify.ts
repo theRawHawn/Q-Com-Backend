@@ -64,24 +64,33 @@ async function waitForPgReady(connectionString: string, timeoutMs: number = 3000
 
 async function insertSyntheticGlBatch(
   pool: pg.Pool,
-  idempotencyKey: string,
-  description: string,
+  transactionReference: string,
+  narration: string,
   amount: number
 ): Promise<string> {
   const batchId = crypto.randomUUID();
   const drId = crypto.randomUUID();
   const crId = crypto.randomUUID();
+  const payloadHash = crypto
+    .createHash('sha256')
+    .update(`${transactionReference}:${amount}:${narration}`)
+    .digest('hex');
+
   await pool.query(
-    `INSERT INTO ledger_journal_batches (id, idempotency_key, reference_type, reference_id, total_debit, total_credit, entry_count)
-     VALUES ($1, $2, 'ORDER_PAYMENT', $1, $3, $3, 2)`,
-    [batchId, idempotencyKey, amount]
+    `INSERT INTO ledger_journal_batches (
+       transaction_reference, journal_batch_id, transaction_type, payload_hash, total_debits, total_credits
+     )
+     VALUES ($1, $2, 'ORDER_FULFILLMENT', $3, $4, $4)`,
+    [transactionReference, batchId, payloadHash, amount]
   );
   await pool.query(
-    `INSERT INTO general_ledger_entries (id, transaction_id, account_code, entry_side, amount, description, reference_type, reference_id)
+    `INSERT INTO general_ledger_entries (
+       id, journal_batch_id, transaction_reference, transaction_type, account_code, entry_side, amount, narration
+     )
      VALUES
-       ($1, $3, '1010', 'DEBIT', $4, $5, 'ORDER_PAYMENT', $3),
-       ($2, $3, '2020', 'CREDIT', $4, $5, 'ORDER_PAYMENT', $3)`,
-    [drId, crId, batchId, amount, description]
+       ($1, $3, $4, 'ORDER_FULFILLMENT', '1010', 'DEBIT', $5, $6),
+       ($2, $3, $4, 'ORDER_FULFILLMENT', '2020', 'CREDIT', $5, $6)`,
+    [drId, crId, batchId, transactionReference, amount, narration]
   );
   return batchId;
 }
@@ -159,10 +168,10 @@ export async function executeRealContainerPitrVerification(): Promise<PitrVerifi
     // Apply full QCOM schema 001-034 on PITR primary
     await runMigrations({ poolOverride: srcPool });
     await srcPool.query(
-      `INSERT INTO general_ledger_accounts (account_code, account_name, account_type)
+      `INSERT INTO general_ledger_accounts (account_code, account_name, category, normal_balance)
        VALUES
-         ('1010', 'Gateway Clearing Cash', 'ASSET'),
-         ('2020', 'Seller Payable Clearing', 'LIABILITY')
+         ('1010', 'Gateway Clearing Cash', 'ASSET', 'DEBIT'),
+         ('2020', 'Seller Payable Clearing', 'LIABILITY', 'CREDIT')
        ON CONFLICT (account_code) DO NOTHING`
     );
 
@@ -289,11 +298,11 @@ export async function executeRealContainerPitrVerification(): Promise<PitrVerifi
     }
     const pitrRecoveryDurationMs = Date.now() - recStart;
 
-    const batchesRes = await recPool.query<{ idempotency_key: string }>(
-      `SELECT idempotency_key FROM ledger_journal_batches WHERE idempotency_key IN ($1, $2, $3)`,
+    const batchesRes = await recPool.query<{ transaction_reference: string }>(
+      `SELECT transaction_reference FROM ledger_journal_batches WHERE transaction_reference IN ($1, $2, $3)`,
       [preBaseKey, preTargetWalKey, postTargetKey]
     );
-    const keys = new Set(batchesRes.rows.map((r) => r.idempotency_key));
+    const keys = new Set(batchesRes.rows.map((r) => r.transaction_reference));
     const preBaseBackupBatchPresent = keys.has(preBaseKey);
     const postBaseBackupPreTargetBatchPresent = keys.has(preTargetWalKey);
     const postTargetBatchExcluded = !keys.has(postTargetKey);
