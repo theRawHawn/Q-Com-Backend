@@ -13,11 +13,11 @@
 2. **PostgreSQL 16 is Authoritative:**  
    Never store primary business state, payment balances, or inventory counts exclusively in Redis or process memory. PostgreSQL 16 is the single source of truth.
 3. **Double-Entry Bookkeeping:**  
-   Any modification affecting money (orders, payments, refunds, settlements, payouts) must balance to zero (Total Debits == Total Credits) in `journal_entries`.
+   Any modification affecting money (orders, payments, refunds, settlements, payouts) must balance to zero (Total Debits == Total Credits) in `ledger_journal_batches` and `general_ledger_entries`.
 4. **Idempotency is Non-Negotiable:**  
    All state-changing endpoints and webhook handlers must guard against duplicate submissions via database constraints (`UNIQUE`) and atomic status transitions.
 5. **No External Payment Gateway Calls:**  
-   Do not connect to external third-party payment gateways or invent live API keys. Testing must use provider abstractions and sandboxes.
+   Do not connect to external third-party payment gateways or invent live API keys. Testing must use provider abstractions and sandboxes (`PAYMENT_MODE=none` in prod, `mock` in dev/test).
 
 ---
 
@@ -26,12 +26,12 @@
 1. **Running Tests:**  
    Execute backend test battery using:
    ```bash
-   npm run test:backend
+   npm --prefix QCOM/backend test
    ```
-   All test suites (37+ suites) must pass with a 100% success rate.
+   All test suites (63 suites + real PG16/Redis 7.0.15 integration harness) must pass with a 100% success rate.
 2. **Database Migrations:**  
-   Always write sequential migration files in `QCOM/backend/migrations/` using advisory locking. Never mutate historical migration files (001-023) directly.
+   Always write sequential forward-only migration files in `QCOM/backend/migrations/` using advisory locking (`42424242`). Never mutate historical migration files (`001`–`034`) directly.
 3. **Compiling the Applet:**  
    Verify root compilation using `compile_applet` before completing turns.
 4. **Documentation Sync:**  
-   When modifying APIs, tables, or security behavior, update the respective canonical documentation (`DATABASE.md`, `API.md`, `AUTH.md`).
+   When modifying APIs, tables, or security behavior, update the respective canonical documentation (`DATABASE.md`, `API.md`, `AUTH.md`, `SECURITY.md`, `DEPLOYMENT.md`, and `runbooks/*`).

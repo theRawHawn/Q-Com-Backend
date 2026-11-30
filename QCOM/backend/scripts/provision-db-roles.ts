@@ -146,6 +146,32 @@ export async function applyPostMigrationRoleGrants(targetDbAdminPool: pg.Pool): 
     }
   }
 
+  // Strictly block DELETE/TRUNCATE on statutory/financial transactional & audit tables
+  const deleteProtectedRuntimeTables = [
+    'orders',
+    'invoices',
+    'credit_notes',
+    'audit_logs',
+    'payment_intents',
+    'refunds',
+    'cod_collections',
+    'cod_remittances',
+    'operational_alert_events',
+  ];
+  for (const tbl of deleteProtectedRuntimeTables) {
+    const exists = await targetDbAdminPool.query(`SELECT to_regclass($1) AS oid`, [`public.${tbl}`]);
+    if (exists.rows[0]?.oid) {
+      await targetDbAdminPool.query(`REVOKE DELETE, TRUNCATE ON public.${tbl} FROM PUBLIC`);
+      await targetDbAdminPool.query(`REVOKE DELETE, TRUNCATE ON public.${tbl} FROM qcom_app_runtime`);
+    }
+  }
+
+  // Deny runtime access to schema_migrations tracking table
+  const schemaMigExists = await targetDbAdminPool.query(`SELECT to_regclass('public.schema_migrations') AS oid`);
+  if (schemaMigExists.rows[0]?.oid) {
+    await targetDbAdminPool.query(`REVOKE ALL ON public.schema_migrations FROM qcom_app_runtime`);
+  }
+
   // Ensure qcom_readonly has SELECT only on non-secret public tables
   await targetDbAdminPool.query(`GRANT USAGE ON SCHEMA public TO qcom_readonly`);
   await targetDbAdminPool.query(`REVOKE ALL ON ALL TABLES IN SCHEMA public FROM qcom_readonly`);
@@ -155,12 +181,21 @@ export async function applyPostMigrationRoleGrants(targetDbAdminPool: pg.Pool): 
     `ALTER DEFAULT PRIVILEGES FOR ROLE qcom_migrator IN SCHEMA public GRANT SELECT ON TABLES TO qcom_readonly`
   );
 
-  const secretTables = ['auth_sessions', 'otp_challenges', 'refresh_tokens'];
+  const secretTables = ['auth_sessions', 'otp_challenges', 'refresh_tokens', 'webhook_events'];
   for (const tbl of secretTables) {
     const exists = await targetDbAdminPool.query(`SELECT to_regclass($1) AS oid`, [`public.${tbl}`]);
     if (exists.rows[0]?.oid) {
       await targetDbAdminPool.query(`REVOKE ALL ON public.${tbl} FROM qcom_readonly`);
     }
+  }
+
+  // Column-restrict users table for qcom_readonly (exclude password_hash, phone, email, pan_number, lockouts)
+  const usersExists = await targetDbAdminPool.query(`SELECT to_regclass('public.users') AS oid`);
+  if (usersExists.rows[0]?.oid) {
+    await targetDbAdminPool.query(`REVOKE SELECT ON public.users FROM qcom_readonly`);
+    await targetDbAdminPool.query(
+      `GRANT SELECT (id, name, account_type, is_suspended, created_at, updated_at, deleted_at, anonymized_at) ON public.users TO qcom_readonly`
+    );
   }
 }
 
@@ -172,9 +207,17 @@ if (process.argv[1] && path.resolve(process.argv[1]) === scriptPath) {
     process.exit(1);
   }
   const targetDb = process.env.PROVISION_TARGET_DB || new URL(adminUrl).pathname.replace(/^\/+/, '') || 'qcom_db';
-  const migratorPassword = process.env.QCOM_MIGRATOR_PASSWORD || 'qcom_migrator_pw_change_me';
-  const appRuntimePassword = process.env.QCOM_APP_RUNTIME_PASSWORD || 'qcom_app_runtime_pw_change_me';
-  const readOnlyPassword = process.env.QCOM_READONLY_PASSWORD || 'qcom_readonly_pw_change_me';
+  const migratorPassword = process.env.QCOM_MIGRATOR_PASSWORD || (process.env.NODE_ENV === 'production' ? '' : 'qcom_migrator_pw_change_me');
+  const appRuntimePassword = process.env.QCOM_APP_RUNTIME_PASSWORD || (process.env.NODE_ENV === 'production' ? '' : 'qcom_app_runtime_pw_change_me');
+  const readOnlyPassword = process.env.QCOM_READONLY_PASSWORD || (process.env.NODE_ENV === 'production' ? '' : 'qcom_readonly_pw_change_me');
+
+  if (
+    process.env.NODE_ENV === 'production' &&
+    [migratorPassword, appRuntimePassword, readOnlyPassword].some((pw) => !pw || pw.length < 12 || pw.includes('change_me'))
+  ) {
+    console.error('[ProvisionRoles] Production requires strong QCOM_MIGRATOR_PASSWORD, QCOM_APP_RUNTIME_PASSWORD, and QCOM_READONLY_PASSWORD (>= 12 chars, non-template).');
+    process.exit(1);
+  }
 
   const maintenancePool = new pg.Pool({ connectionString: adminUrl });
   provisionLeastPrivilegeRoles(maintenancePool, targetDb, {

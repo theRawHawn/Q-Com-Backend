@@ -113,8 +113,10 @@ All `/api/admin/*` endpoints require valid JWT `Authorization: Bearer <token>`; 
 | `/v1/admin/coupons` (`GET`, `POST`, `PATCH /:id`) | GET/POST/PATCH | `SUPER_ADMIN`, `FINANCE_ADMIN`, `OPERATIONS` | Manages coupon definitions, usage limits, funding splits & conflict groups (audited) |
 | `/v1/admin/promotions` (`GET`, `POST`, `PATCH /:id`, `DELETE /:id`) | GET/POST/PATCH/DELETE | `SUPER_ADMIN`, `FINANCE_ADMIN`, `OPERATIONS` | Manages promotional rules (`CART_SLAB`, `BOGO`, `CATEGORY_DISCOUNT`, `FREE_DELIVERY`) |
 | `/v1/admin/discounts/report` | GET | `SUPER_ADMIN`, `FINANCE_ADMIN`, `OPERATIONS` | Aggregated seller vs. platform discount funding & COA `5040` subsidy report |
-| `/v1/admin/observability/metrics` | GET | `SUPER_ADMIN`, `ADMIN`, `FINANCE_ADMIN`, `OPERATIONS` | Rolling HTTP latency/error percentiles, PG pool stats, queue/backlog depths, Redis policy matrix |
-| `/v1/admin/observability/alerts` | GET | `SUPER_ADMIN`, `ADMIN`, `FINANCE_ADMIN`, `OPERATIONS` | Live saturation, 5xx, outbox DLQ, stale refund, COD SLA, and Redis health alert evaluations with runbook links |
+| `/v1/admin/observability/metrics` | GET | `SUPER_ADMIN`, `ADMIN`, `FINANCE_ADMIN`, `OPERATIONS` | Rolling HTTP latency/error percentiles, PG pool stats, queue/backlog depths, worker heartbeats, backup/WAL/PITR status, Redis policy matrix |
+| `/v1/admin/observability/alerts` | GET | `SUPER_ADMIN`, `ADMIN`, `FINANCE_ADMIN`, `OPERATIONS` | Evaluates 21 infrastructure/worker/financial/security/DR alert rules, persists state to `operational_alert_events`, returns `externalDelivery` (`UNCONFIGURED` or webhook dispatch result when `?dispatch=true`) & SLA `escalationPolicy` |
+| `/v1/admin/observability/alerts/history` | GET | `SUPER_ADMIN`, `ADMIN`, `FINANCE_ADMIN`, `OPERATIONS` | Queries durable alert firing/resolved history (`?status=FIRING\|RESOLVED&severity=WARNING\|CRITICAL&limit=50`) from PostgreSQL with in-memory fallback |
+| `/v1/admin/observability/readiness` | GET | `SUPER_ADMIN`, `ADMIN`, `FINANCE_ADMIN`, `OPERATIONS` | Returns consolidated production readiness posture (payment mode, DB/Redis health, worker heartbeats, backup/DR status, external alerting config, escalation policy) |
 
 ---
 

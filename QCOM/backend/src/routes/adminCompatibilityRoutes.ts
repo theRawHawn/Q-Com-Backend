@@ -11,6 +11,7 @@ import { isCodPaymentMethod } from '../modules/ledger/ledgerService.js';
 import { codCashAccountabilityService } from '../modules/settlements/codCashAccountabilityService.js';
 import { couponPromotionService, CouponPromotionError } from '../modules/pricing/couponPromotionService.js';
 import { metricsService } from '../modules/observability/metricsService.js';
+import { alertService, ALERT_ESCALATION_POLICY } from '../modules/observability/alertService.js';
 import { REDIS_FAILURE_MATRIX } from '../database/redis.js';
 
 export const adminCompatibilityRouter = Router();
@@ -1297,13 +1298,20 @@ adminCompatibilityRouter.get('/observability/metrics', authenticate, requireRole
   }
 });
 
-adminCompatibilityRouter.get('/observability/alerts', authenticate, requireRole(AUDIT_VIEW_ROLES), async (_req: Request, res: Response): Promise<void> => {
+adminCompatibilityRouter.get('/observability/alerts', authenticate, requireRole(AUDIT_VIEW_ROLES), async (req: Request, res: Response): Promise<void> => {
   try {
     const snapshot = await metricsService.getOperationalSnapshot();
+    const shouldDispatch = req.query.dispatch === 'true';
+    const dispatchResult = await alertService.evaluateAndDispatchAlerts({
+      alerts: snapshot.alerts,
+      dispatchExternal: shouldDispatch,
+    });
     const triggered = snapshot.alerts.filter((a) => a.triggered);
     res.status(200).json({
       success: true,
       triggeredCount: triggered.length,
+      externalDelivery: dispatchResult.externalDelivery,
+      escalationPolicy: ALERT_ESCALATION_POLICY,
       alerts: snapshot.alerts,
     });
   } catch (err: any) {
@@ -1311,6 +1319,44 @@ adminCompatibilityRouter.get('/observability/alerts', authenticate, requireRole(
       success: false,
       error: 'OBSERVABILITY_ALERTS_FAILED',
       message: safeErrorMessage(err, 'Failed to evaluate operational alerts.'),
+    });
+  }
+});
+
+adminCompatibilityRouter.get('/observability/alerts/history', authenticate, requireRole(AUDIT_VIEW_ROLES), async (req: Request, res: Response): Promise<void> => {
+  try {
+    const history = await alertService.listAlertHistory({
+      status: typeof req.query.status === 'string' ? req.query.status : undefined,
+      severity: typeof req.query.severity === 'string' ? req.query.severity : undefined,
+      limit: req.query.limit ? Number(req.query.limit) : undefined,
+    });
+    res.status(200).json({
+      success: true,
+      source: history.source,
+      externalDelivery: alertService.getExternalDeliveryStatus(),
+      events: history.events,
+    });
+  } catch (err: any) {
+    res.status(500).json({
+      success: false,
+      error: 'OBSERVABILITY_ALERT_HISTORY_FAILED',
+      message: safeErrorMessage(err, 'Failed to retrieve operational alert history.'),
+    });
+  }
+});
+
+adminCompatibilityRouter.get('/observability/readiness', authenticate, requireRole(AUDIT_VIEW_ROLES), async (_req: Request, res: Response): Promise<void> => {
+  try {
+    const posture = await alertService.getReadinessPosture();
+    res.status(200).json({
+      success: true,
+      readiness: posture,
+    });
+  } catch (err: any) {
+    res.status(500).json({
+      success: false,
+      error: 'OBSERVABILITY_READINESS_FAILED',
+      message: safeErrorMessage(err, 'Failed to gather operational readiness posture.'),
     });
   }
 });

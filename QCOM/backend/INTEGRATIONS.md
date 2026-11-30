@@ -24,7 +24,7 @@
 - **Implementation Detail:**
   - `PaymentProvider` interface (`src/modules/payments/provider/PaymentProvider.ts`) defines payment creation, capture, verification, refund, and webhook signature validation contracts.
   - `MockPaymentProvider` (`src/modules/payments/provider/MockPaymentProvider.ts`) executes local deterministic simulations for all test and sandbox environments.
-  - In production (`NODE_ENV=production`), `validateProductionSecurity()` explicitly forbids mock payments. Live credentials (`RAZORPAY_KEY_ID`, `RAZORPAY_KEY_SECRET`) must be provided via Cloud Secret Manager prior to deployment.
+  - In production (`NODE_ENV=production`), `validateProductionSecurity()` explicitly forbids `PAYMENT_MODE=mock` (`none` pre-PSP mode fails closed cleanly until a PSP is selected and onboarded).
   - Webhook processing handles HMAC-SHA256 signature verification and durable deduplication.
 
 ---
@@ -33,7 +33,7 @@
 
 - **Current Status:** **DECOUPLED OUTBOX PATTERN WITH MOCK PROVIDER**
 - **SMS / Push Provider:** Handled through `notificationService.ts`.
-- **Telephony Mode:** Set to `mock` by default in development and test environments to prevent SMS leakage. Real integration adapters are pluggable via outbox event subscribers (`onOrderCreated`, `onDispatchAssigned`).
+- **Telephony Mode:** Set to `mock` by default in development and test environments to prevent SMS leakage (`validateProductionSecurity()` forbids `mock` in production). Real integration adapters are pluggable via outbox event subscribers (`ORDER_CREATED`, `OrderPlaced`, `ReturnCompleted`).
 
 ---
 
@@ -42,3 +42,11 @@
 - **Status:** **ACTIVE NATIVE INTEGRATION**
 - **Technology:** `ws` WebSocket library mounted on HTTP server at `/ws/v1`.
 - **Pub/Sub Cluster Backplane:** Redis pub/sub backplane relays broadcast events across horizontal backend instances.
+
+---
+
+## 5. External Operational Alerting Webhook Sink
+
+- **Current Status:** **IMPLEMENTED CLIENT & HMAC SIGNING — EXTERNAL ENDPOINT `UNCONFIGURED` BY DEFAULT**
+- **Implementation:** `src/modules/observability/alertService.ts` (`OperationalAlertService`) persists firing/resolved alerts to PostgreSQL `operational_alert_events` (`Migration 034`) with anti-storm deduplication (`ALERT_COOLDOWN_SECONDS`).
+- **Transport:** When `ALERT_WEBHOOK_URL` (`https://` required in `NODE_ENV=production`) and `ALERT_WEBHOOK_SECRET` (>= 16 chars) are provided, dispatches bounded retries with `X-QCOM-Alert-Signature: sha256=<hex>` (`HMAC-SHA256`) to any compatible webhook/incident-management receiver (Slack, PagerDuty bridge, Opsgenie, custom receiver). When unset, `externalDelivery.status` reports `UNCONFIGURED`.

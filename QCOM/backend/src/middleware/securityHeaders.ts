@@ -22,5 +22,17 @@ export function securityHeadersMiddleware(req: Request, res: Response, next: Nex
   // Frame protection for web clients
   res.setHeader('X-Frame-Options', 'SAMEORIGIN');
 
+  // Restrict unused browser device capabilities
+  res.setHeader('Permissions-Policy', 'geolocation=(), microphone=(), camera=()');
+
+  // Enforce HTTPS HSTS in production or forwarded TLS termination
+  if (
+    process.env.NODE_ENV === 'production' ||
+    req?.secure ||
+    req?.headers?.['x-forwarded-proto'] === 'https'
+  ) {
+    res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
+  }
+
   next();
 }

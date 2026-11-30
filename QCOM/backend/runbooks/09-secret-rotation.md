@@ -32,5 +32,8 @@ If a signing key is leaked:
 
 ---
 
-## 3. Webhook / Internal HMAC Secrets
-- Rotate `PAYMENT_WEBHOOK_SECRET` / `PAYMENT_SECRET` only in coordination with future PSP configuration (while `PAYMENT_MODE=none` in pre-PSP state, keep high-entropy distinct secrets configured per environment).
+## 3. Webhook, Operational Alerting & Internal HMAC Secrets
+- Rotate `PAYMENT_WEBHOOK_SECRET` / `PAYMENT_SECRET` (>= 32 chars in production) only in coordination with future PSP configuration (while `PAYMENT_MODE=none` in pre-PSP state, keep high-entropy distinct secrets configured per environment).
+- **Operational Alerting Webhook (`ALERT_WEBHOOK_URL`, `ALERT_WEBHOOK_SECRET`):**
+  - When `ALERT_WEBHOOK_URL` is configured in `NODE_ENV=production`, `validateProductionSecurity()` enforces `https://` transport and requires `ALERT_WEBHOOK_SECRET` >= 16 characters (`HMAC-SHA256` header `X-QCOM-Alert-Signature: sha256=<hex>` over `<timestamp>.<body>`).
+  - Rotate `ALERT_WEBHOOK_SECRET` by updating the receiving alert sink to accept both old and new secrets briefly, updating `ALERT_WEBHOOK_SECRET` in the secret manager, rolling API replicas, and verifying a signed dispatch via `GET /api/v1/admin/observability/alerts?dispatch=true`.

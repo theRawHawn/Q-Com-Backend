@@ -1,7 +1,7 @@
 # QCOM Platform — Product Requirements Document (PRD)
 
-**Document Version:** 1.2.0 (Sprint 16.1 Staging Verified Baseline)  
-**Status:** Approved for Staging (Gateway & Statutory Tax Counsel Sign-offs Pending Production)  
+**Document Version:** 1.3.0 (Sprint 16.3 Staging Verified Baseline)  
+**Status:** Approved With Conditions — Staging Only (Managed Cloud PITR, Alert Sink, PSP, Legal/DPO & Tax/CA Sign-Offs Pending Production)  
 **Audience:** Engineering, Architecture, Product, Operations  
 
 ---

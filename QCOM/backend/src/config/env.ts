@@ -4,36 +4,63 @@ import { z } from 'zod';
 // Load .env if present
 dotenv.config();
 
-const envSchema = z.object({
+function parseStrictBooleanEnv(defaultValue: boolean) {
+  return z.preprocess(
+    (val) => {
+      if (val === undefined || val === null || val === '') return defaultValue;
+      if (typeof val === 'boolean') return val;
+      if (typeof val === 'string') {
+        const norm = val.trim().toLowerCase();
+        if (norm === 'true' || norm === '1') return true;
+        if (norm === 'false' || norm === '0') return false;
+      }
+      return val;
+    },
+    z.boolean()
+  );
+}
+
+const optionalTrimmedString = z.preprocess(
+  (val) => (typeof val === 'string' && val.trim() === '' ? undefined : val),
+  z.string().trim().optional()
+);
+
+const optionalBoundedUrl = z.preprocess(
+  (val) => (typeof val === 'string' && val.trim() === '' ? undefined : val),
+  z.string().trim().max(512).url().optional()
+);
+
+export const envSchema = z.object({
   NODE_ENV: z.enum(['development', 'production', 'test']).default('development'),
   PORT: z.coerce.number().default(4000),
   LOG_LEVEL: z.enum(['debug', 'info', 'warn', 'error']).default('info'),
 
   // Database settings (runtime least-privilege pool vs migrator/reporting separation)
-  DATABASE_URL: z.string().default('postgresql://postgres:postgres@localhost:5432/qcom_db'),
-  DATABASE_POOL_URL: z.string().optional(),
-  DATABASE_MIGRATION_URL: z.preprocess(
-    (val) => (typeof val === 'string' && val.trim() === '' ? undefined : val),
-    z.string().optional()
-  ),
-  DATABASE_REPORTING_URL: z.preprocess(
-    (val) => (typeof val === 'string' && val.trim() === '' ? undefined : val),
-    z.string().optional()
-  ),
+  DATABASE_URL: z.string().max(1024).default('postgresql://postgres:postgres@localhost:5432/qcom_db'),
+  DATABASE_POOL_URL: optionalTrimmedString,
+  DATABASE_MIGRATION_URL: optionalTrimmedString,
+  DATABASE_REPORTING_URL: optionalTrimmedString,
   DATABASE_MAX_POOL_SIZE: z.coerce.number().min(1).max(50).default(10),
-  DATABASE_IDLE_TIMEOUT_MS: z.coerce.number().default(30000),
-  DATABASE_CONNECTION_TIMEOUT_MS: z.coerce.number().default(5000),
-  DATABASE_STATEMENT_TIMEOUT_MS: z.coerce.number().default(10000),
-  DATABASE_QUERY_TIMEOUT_MS: z.coerce.number().default(10000),
-  DATABASE_SSL_REJECT_UNAUTHORIZED: z.coerce.boolean().default(true),
-  DATABASE_CA_CERT: z.string().optional(),
+  DATABASE_IDLE_TIMEOUT_MS: z.coerce.number().min(1000).max(300000).default(30000),
+  DATABASE_CONNECTION_TIMEOUT_MS: z.coerce.number().min(500).max(60000).default(5000),
+  DATABASE_STATEMENT_TIMEOUT_MS: z.coerce.number().min(500).max(120000).default(10000),
+  DATABASE_QUERY_TIMEOUT_MS: z.coerce.number().min(500).max(120000).default(10000),
+  DATABASE_SSL_REJECT_UNAUTHORIZED: parseStrictBooleanEnv(true),
+  DATABASE_CA_CERT: z.string().max(16384).optional(),
 
   // Server Timeouts & Graceful Shutdown Drain
   HTTP_REQUEST_TIMEOUT_MS: z.coerce.number().min(1000).max(120000).optional(),
   SHUTDOWN_DRAIN_TIMEOUT_MS: z.coerce.number().min(1000).max(60000).optional(),
 
   // Redis ephemeral settings
-  REDIS_URL: z.string().default('redis://localhost:6379'),
+  REDIS_URL: z.string().max(1024).default('redis://localhost:6379'),
+
+  // Provider-neutral external alert sink settings (optional; never fabricated)
+  ALERT_WEBHOOK_URL: optionalBoundedUrl,
+  ALERT_WEBHOOK_SECRET: optionalTrimmedString,
+  ALERT_WEBHOOK_TIMEOUT_MS: z.coerce.number().int().min(500).max(15000).optional(),
+  ALERT_WEBHOOK_MAX_RETRIES: z.coerce.number().int().min(0).max(5).optional(),
+  ALERT_COOLDOWN_SECONDS: z.coerce.number().int().min(10).max(3600).optional(),
 
   // Pluggable modes
   PAYMENT_MODE: z.enum(['none', 'mock', 'razorpay_test', 'production']).default('mock'),
@@ -41,8 +68,8 @@ const envSchema = z.object({
   TELEPHONY_MODE: z.enum(['mock', 'exotel', 'twilio']).default('mock'),
 
   // CORS
-  CORS_ALLOWED_ORIGINS: z.string().default('*'),
-  TRUST_PROXY_CIDRS: z.string().default(''),
+  CORS_ALLOWED_ORIGINS: z.string().max(2048).default('*'),
+  TRUST_PROXY_CIDRS: z.string().max(2048).default(''),
 
   // Sprint 2 & 16.2: Centralized Authentication, JWT Security & Zero-Downtime Secret Rotation
   JWT_SECRET: z.string().default('qcom_dev_access_secret_2026_super_secure_key'),
@@ -50,15 +77,9 @@ const envSchema = z.object({
     (val) => val ?? process.env.JWT_SECRET,
     z.string().default('qcom_dev_access_secret_2026_super_secure_key')
   ),
-  JWT_ACCESS_SECRET_PREVIOUS: z.preprocess(
-    (val) => (typeof val === 'string' && val.trim() === '' ? undefined : val),
-    z.string().optional()
-  ),
+  JWT_ACCESS_SECRET_PREVIOUS: optionalTrimmedString,
   JWT_REFRESH_SECRET: z.string().default('qcom_dev_refresh_secret_2026_super_secure_key'),
-  JWT_REFRESH_SECRET_PREVIOUS: z.preprocess(
-    (val) => (typeof val === 'string' && val.trim() === '' ? undefined : val),
-    z.string().optional()
-  ),
+  JWT_REFRESH_SECRET_PREVIOUS: optionalTrimmedString,
   JWT_ISSUER: z.string().default('qcom-auth-engine'),
   JWT_AUDIENCE: z.string().default('qcom-clients'),
   ACCESS_TOKEN_TTL_MINUTES: z.coerce.number().default(15), // 15 minutes access token
@@ -118,23 +139,54 @@ const envSchema = z.object({
     (val) => (typeof val === 'string' && val.trim() === '' ? undefined : val),
     z.string().trim().regex(/^[0-9]{2}$/).optional()
   ),
-  EINVOICING_ENABLED: z.preprocess(
-    (val) => (val === true || val === 'true' || val === '1'),
-    z.boolean().default(false)
-  ),
+  EINVOICING_ENABLED: parseStrictBooleanEnv(false),
 });
 
 export type EnvConfig = z.infer<typeof envSchema>;
 
+const PLACEHOLDER_DB_PASSWORDS = new Set([
+  'change_me',
+  'qcom_password',
+  'qcom_staging_password',
+  'postgres',
+  'password',
+  'qcom_migrator_pw_change_me',
+  'qcom_app_runtime_pw_change_me',
+  'qcom_readonly_pw_change_me',
+]);
+
+function validateProductionConnectionString(label: string, connStr?: string): void {
+  if (!connStr) return;
+  let parsed: URL;
+  try {
+    parsed = new URL(connStr);
+  } catch {
+    throw new Error(`[Security Exception] Production ${label} must be a valid PostgreSQL connection URI.`);
+  }
+  const host = parsed.hostname.toLowerCase();
+  const isLocal = host === 'localhost' || host === '127.0.0.1' || host === '::1';
+  const password = decodeURIComponent(parsed.password || '');
+  if (!isLocal && (!password || password.length < 12 || PLACEHOLDER_DB_PASSWORDS.has(password) || password.includes('change_me'))) {
+    throw new Error(`[Security Exception] Production ${label} requires a non-template, strong credential (minimum 12 characters).`);
+  }
+}
+
+export type SecurityValidationConfig = Omit<
+  EnvConfig,
+  'ALERT_WEBHOOK_TIMEOUT_MS' | 'ALERT_WEBHOOK_MAX_RETRIES' | 'ALERT_COOLDOWN_SECONDS'
+> &
+  Partial<Pick<EnvConfig, 'ALERT_WEBHOOK_TIMEOUT_MS' | 'ALERT_WEBHOOK_MAX_RETRIES' | 'ALERT_COOLDOWN_SECONDS'>>;
+
 /**
  * Validates security rules and fails closed on insecure configurations in production.
  */
-export function validateProductionSecurity(config: EnvConfig): void {
+export function validateProductionSecurity(config: SecurityValidationConfig): void {
   if (config.NODE_ENV === 'production') {
     const defaultDevSecrets = [
       'qcom_dev_secret_key_2026',
       'qcom_dev_access_secret_2026_super_secure_key',
       'qcom_dev_refresh_secret_2026_super_secure_key',
+      'qcom_dev_secret_replace_in_production_key_2026',
     ];
 
     if (!config.JWT_ACCESS_SECRET || defaultDevSecrets.includes(config.JWT_ACCESS_SECRET) || config.JWT_ACCESS_SECRET.length < 32) {
@@ -171,6 +223,40 @@ export function validateProductionSecurity(config: EnvConfig): void {
       throw new Error('[Security Exception] Production runtime DATABASE_URL must use least-privilege credentials distinct from DATABASE_MIGRATION_URL.');
     }
 
+    if (config.DATABASE_REPORTING_URL) {
+      if (
+        (config.DATABASE_URL && config.DATABASE_REPORTING_URL === config.DATABASE_URL) ||
+        (config.DATABASE_POOL_URL && config.DATABASE_REPORTING_URL === config.DATABASE_POOL_URL) ||
+        (config.DATABASE_MIGRATION_URL && config.DATABASE_REPORTING_URL === config.DATABASE_MIGRATION_URL)
+      ) {
+        throw new Error('[Security Exception] Production DATABASE_REPORTING_URL must use dedicated read-only credentials distinct from runtime and migration URLs.');
+      }
+    }
+
+    validateProductionConnectionString('DATABASE_URL', config.DATABASE_URL);
+    validateProductionConnectionString('DATABASE_POOL_URL', config.DATABASE_POOL_URL);
+    validateProductionConnectionString('DATABASE_MIGRATION_URL', config.DATABASE_MIGRATION_URL);
+    validateProductionConnectionString('DATABASE_REPORTING_URL', config.DATABASE_REPORTING_URL);
+
+    if (config.REDIS_URL) {
+      let parsedRedis: URL;
+      try {
+        parsedRedis = new URL(config.REDIS_URL);
+      } catch {
+        throw new Error('[Security Exception] Production REDIS_URL must be a valid Redis connection URI.');
+      }
+      const redisHost = parsedRedis.hostname.toLowerCase();
+      const isLocalRedis = redisHost === 'localhost' || redisHost === '127.0.0.1' || redisHost === '::1';
+      if (!isLocalRedis) {
+        if (parsedRedis.protocol !== 'rediss:') {
+          throw new Error('[Security Exception] Production non-local REDIS_URL must use TLS (rediss://).');
+        }
+        if (!parsedRedis.password || parsedRedis.password.length < 8) {
+          throw new Error('[Security Exception] Production non-local REDIS_URL requires authentication credentials.');
+        }
+      }
+    }
+
     if (config.TELEPHONY_MODE === 'mock') {
       throw new Error('[Security Exception] Mock OTP/telephony provider is strictly prohibited in production mode.');
     }
@@ -179,16 +265,38 @@ export function validateProductionSecurity(config: EnvConfig): void {
       throw new Error('[Security Exception] Mock or test payment mode is strictly prohibited in production mode. Live payment gateway is required.');
     }
 
-    if (config.PAYMENT_SECRET === 'qcom_secure_payment_secret_2026_isolated_key') {
-      throw new Error('[Security Exception] Production requires high-entropy non-default PAYMENT_SECRET.');
+    if (
+      config.PAYMENT_SECRET !== undefined &&
+      (config.PAYMENT_SECRET === 'qcom_secure_payment_secret_2026_isolated_key' || config.PAYMENT_SECRET.length < 32)
+    ) {
+      throw new Error('[Security Exception] Production requires high-entropy non-default PAYMENT_SECRET (minimum 32 characters).');
     }
 
     if (config.DATABASE_SSL_REJECT_UNAUTHORIZED === false) {
       throw new Error('[Security Exception] Database TLS certificate validation cannot be disabled in production (rejectUnauthorized must be true).');
     }
 
-    if (config.CORS_ALLOWED_ORIGINS === '*') {
+    const corsList = (config.CORS_ALLOWED_ORIGINS || '')
+      .split(',')
+      .map((o) => o.trim())
+      .filter(Boolean);
+    if (config.CORS_ALLOWED_ORIGINS === '*' || corsList.includes('*')) {
       throw new Error('[Security Exception] Wildcard CORS origin (*) is prohibited in authenticated production environments.');
+    }
+
+    if (config.ALERT_WEBHOOK_URL) {
+      let alertUrl: URL;
+      try {
+        alertUrl = new URL(config.ALERT_WEBHOOK_URL);
+      } catch {
+        throw new Error('[Security Exception] Production ALERT_WEBHOOK_URL must be a valid HTTPS URL.');
+      }
+      if (alertUrl.protocol !== 'https:') {
+        throw new Error('[Security Exception] Production ALERT_WEBHOOK_URL must use HTTPS transport.');
+      }
+      if (!config.ALERT_WEBHOOK_SECRET || config.ALERT_WEBHOOK_SECRET.length < 16 || config.ALERT_WEBHOOK_SECRET.includes('change_me')) {
+        throw new Error('[Security Exception] Production ALERT_WEBHOOK_URL requires high-entropy ALERT_WEBHOOK_SECRET (minimum 16 characters).');
+      }
     }
 
     // Provider-neutral validation when a live payment gateway is enabled in production
@@ -268,6 +376,10 @@ export function validateProductionSecurity(config: EnvConfig): void {
         }
       }
     }
+
+    if (config.JWT_ACCESS_SECRET === config.JWT_REFRESH_SECRET) {
+      throw new Error('[Security Exception] Production JWT_ACCESS_SECRET and JWT_REFRESH_SECRET must be distinct cryptographic secrets.');
+    }
     // When config.PAYMENT_MODE === 'none', no gateway credentials are required.
     // General application services start cleanly and online payment endpoints fail safely.
   }
@@ -280,8 +392,8 @@ export function validateProductionSecurity(config: EnvConfig): void {
   }
 }
 
-function parseEnv(): EnvConfig {
-  const result = envSchema.safeParse(process.env);
+export function parseEnvObject(source: NodeJS.ProcessEnv | Record<string, unknown>): EnvConfig {
+  const result = envSchema.safeParse(source);
   if (!result.success) {
     const errorDetails = result.error.issues.map((e: any) => `${e.path.join('.')}: ${e.message}`).join(', ');
     throw new Error(`[Configuration Error] Invalid environment configuration: ${errorDetails}`);
@@ -290,9 +402,16 @@ function parseEnv(): EnvConfig {
     ...result.data,
     HTTP_REQUEST_TIMEOUT_MS: result.data.HTTP_REQUEST_TIMEOUT_MS ?? 30000,
     SHUTDOWN_DRAIN_TIMEOUT_MS: result.data.SHUTDOWN_DRAIN_TIMEOUT_MS ?? 10000,
+    ALERT_WEBHOOK_TIMEOUT_MS: result.data.ALERT_WEBHOOK_TIMEOUT_MS ?? 3000,
+    ALERT_WEBHOOK_MAX_RETRIES: result.data.ALERT_WEBHOOK_MAX_RETRIES ?? 2,
+    ALERT_COOLDOWN_SECONDS: result.data.ALERT_COOLDOWN_SECONDS ?? 300,
   };
   validateProductionSecurity(config);
   return config;
+}
+
+function parseEnv(): EnvConfig {
+  return parseEnvObject(process.env);
 }
 
 export const env = parseEnv();

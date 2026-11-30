@@ -1,6 +1,6 @@
 # QCOM Security & Access-Control Architecture (`SECURITY`)
 
-**Last Hardened:** Sprint 16.2 — Production Security, DB Privilege Isolation & Operational Resilience  
+**Last Hardened:** Sprint 16.3 — Production Infrastructure Readiness, Zod v4 Remediation & Alerting Durability  
 **Scope:** Unified Backend Engine (`QCOM/backend`) serving Customer, Seller, Delivery Partner, and Admin Operations applications.
 
 ---
@@ -9,9 +9,9 @@
 
 | Boundary | Enforcement Mechanism | Source |
 | :--- | :--- | :--- |
-| **Environment & Secrets** | Zod schema with `JWT_SECRET` alias preprocessing, `DATABASE_URL !== DATABASE_MIGRATION_URL` guard, and `JWT_*_SECRET_PREVIOUS !== current` check in `validateProductionSecurity()` | `src/config/env.ts` |
-| **PostgreSQL Privilege Isolation** | Separated `qcom_migrator` (DDL owner), `qcom_app_runtime` (`NOSUPERUSER`, DML-only, no `DELETE` on ledgers/orders/invoices/audit, no `qcom_internal` access), and `qcom_readonly` (reporting/reconciliation) | `migrations/033_sprint16_2_operational_resilience.sql`, `scripts/provision-db-roles.ts` |
-| **Transport, Timeouts & CORS** | Helmet headers; `CORS_ALLOWED_ORIGINS='*'` enforces `credentials: false`; CIDR-verified proxy IP (`TRUST_PROXY_CIDRS`); HTTP `requestTimeout` / `headersTimeout` / `keepAliveTimeout` bounds | `src/app.ts`, `src/server.ts`, `src/utils/network.ts` |
+| **Environment & Secrets** | Zod v4 (`^4.6.7`) schema with strict boolean coercion (`parseStrictBooleanEnv`), `DATABASE_URL !== DATABASE_MIGRATION_URL !== DATABASE_REPORTING_URL`, non-local DB strong password & SSL (`DATABASE_SSL_REJECT_UNAUTHORIZED=true`), non-local Redis `rediss://` + auth, distinct `JWT_ACCESS_SECRET !== JWT_REFRESH_SECRET` & `*_PREVIOUS !== current`, `PAYMENT_SECRET >= 32`, `EINVOICING_ENABLED=true` IRP creds check, wildcard `*` rejection inside multi-origin `CORS_ALLOWED_ORIGINS`, and `https://` + >=16-char secret for `ALERT_WEBHOOK_URL` | `src/config/env.ts` |
+| **PostgreSQL Privilege Isolation** | Separated `qcom_migrator` (DDL owner), `qcom_app_runtime` (`NOSUPERUSER`, DML-only, no `DELETE`/`TRUNCATE` on `general_ledger_entries`, `ledger_journal_batches`, `seller_ledgers`, `rider_ledgers`, `orders`, `invoices`, `credit_notes`, `audit_logs`, `payment_intents`, `refunds`, `cod_collections`, `cod_remittances`, `operational_alert_events`, zero DDL, no `qcom_internal`/`schema_migrations`), and `qcom_readonly` (reporting/reconciliation; denied `webhook_events`, `auth_sessions`, `refresh_tokens`, `otp_challenges`, and `users` secret columns) | `migrations/033_*.sql`, `migrations/034_*.sql`, `scripts/provision-db-roles.ts` |
+| **Transport, Timeouts & CORS** | Helmet + HSTS (`Strict-Transport-Security` in prod) + `Permissions-Policy` + `X-Frame-Options: DENY` + `X-Content-Type-Options: nosniff`; `CORS_ALLOWED_ORIGINS='*'` enforces `credentials: false`; CIDR-verified proxy IP (`TRUST_PROXY_CIDRS`); HTTP `requestTimeout` / `headersTimeout` / `keepAliveTimeout` bounds | `src/app.ts`, `src/middleware/securityHeaders.ts`, `src/server.ts`, `src/utils/network.ts` |
 | **Authentication & Erasure Blocking** | Bearer JWT HS256 (`JWT_ACCESS_SECRET` + `JWT_ACCESS_SECRET_PREVIOUS`), live `auth_sessions`, `is_suspended = FALSE`, `deleted_at`/`anonymized_at` fail-closed blocks, `token_version` parity | `src/middleware/auth.ts`, `src/modules/auth/*`, `src/modules/rbac/rbacService.ts` |
 | **Cross-Instance Revocation** | PostgreSQL `auth_sessions` + `refresh_tokens` revocation synced across nodes via Redis `qcom:ws:broadcast` `SESSION_REVOKED` / `USER_LOGOUT_ALL` | `src/modules/auth/authService.ts`, `src/modules/realtime/websocketServer.ts` |
 | **Rate Limiting** | Redis-backed sliding-window limiters; security-sensitive OTP/payment/COD/return/pricing endpoints fail closed (`503`), general API fails open with `X-RateLimit-Status: unavailable` | `src/middleware/rateLimiter.ts`, `src/database/redis.ts` |
@@ -48,5 +48,5 @@
 
 ## 4. DPDP Privacy Controls & Known Dependency Audit Status
 - **DPDP Act 2023 Baseline (`src/modules/customers/customerService.ts`):** Granular opt-in/opt-out consent tracking (`user_privacy_consents` + immutable `user_privacy_consent_history`), portable user data export (`/api/v1/profile/data-export`), and financial-safe erasure (`/api/v1/profile/erasure`) blocking active/in-flight orders or unsettled rider COD liabilities (`409`) while retaining statutory GST invoices, credit notes, and GL records under explicit legal retention basis. Legal privacy notice copy and DPO escalation workflows remain subject to legal/DPO sign-off before public launch.
-- **Dependency Audit (`npm audit`):** Repository baseline carries `zod < 4.6.6` (`GHSA-mrhx-c7xc-m3w5`, 1 high-severity advisory for memory exhaustion on oversized constrained collections; upgrading from Zod v3 to v4 requires a planned major-version schema migration).
+- **Dependency Audit (`npm audit`):** Upgraded `zod` from `^3.22.4` to `^4.6.7`, eliminating `GHSA-mrhx-c7xc-m3w5` (`npm --prefix QCOM/backend audit --omit=dev --audit-level=high` reports `0 vulnerabilities`, and CI enforces this audit gate on every run).
 - **Third-Party OAuth / SSO:** OAuth2/OIDC social or enterprise SSO flows are not implemented in QCOM; authentication uses Phone OTP (Customer/Seller/Rider) and Employee Code + Scrypt password (Admin).

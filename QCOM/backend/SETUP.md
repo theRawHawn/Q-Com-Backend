@@ -32,6 +32,7 @@
    - `JWT_ACCESS_SECRET_PREVIOUS` / `JWT_REFRESH_SECRET_PREVIOUS` (Optional during zero-downtime key rotation window)
    - `PAYMENT_MODE=mock` (Never use live payment credentials in development; production pre-PSP uses `none`)
    - `TELEPHONY_MODE=mock`
+   - `ALERT_WEBHOOK_URL` / `ALERT_WEBHOOK_SECRET` / `ALERT_WEBHOOK_TIMEOUT_MS` / `ALERT_WEBHOOK_MAX_RETRIES` / `ALERT_COOLDOWN_SECONDS` (Optional; when `ALERT_WEBHOOK_URL` is unset, external alert delivery reports `UNCONFIGURED`)
 
 ---
 
@@ -70,7 +71,7 @@ If the active Redis server does not report exact `redis_version:7.0.15`, `verify
 
 ### Database Migrations & Seeds
 
-1. Run schema migrations (`001`–`033`):
+1. Run schema migrations (`001`–`034`):
    ```bash
    npm --prefix QCOM/backend run db:migrate
    ```
@@ -80,10 +81,12 @@ If the active Redis server does not report exact `redis_version:7.0.15`, `verify
    npm --prefix QCOM/backend run db:seed
    ```
 
-3. Provision least-privilege PostgreSQL roles & verify backup/restore drill (optional in local dev, standard in staging/prod):
+3. Provision least-privilege PostgreSQL roles & verify backup/PITR/dependency hygiene:
    ```bash
    npm --prefix QCOM/backend run db:roles:provision
    npm --prefix QCOM/backend run db:backup:verify
+   npx tsx QCOM/backend/scripts/pitr-verify.ts
+   npm --prefix QCOM/backend audit --omit=dev --audit-level=high
    ```
 
 ---

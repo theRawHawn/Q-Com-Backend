@@ -1,8 +1,11 @@
 # Runbook 01 — PostgreSQL Outage, Pool Exhaustion & Latency Spike
 
 **Alert Triggers (`GET /api/v1/admin/observability/alerts`):**
-- `HIGH_HTTP_5XX_RATE` (`CRITICAL`, HTTP 5xx ratio > `0.05` across >= 20 requests)
+- `DATABASE_UNAVAILABLE` (`CRITICAL`, `checkDatabaseHealth().alive === false`)
+- `DB_POOL_EXHAUSTION` (`CRITICAL`, `waitingCount > 0 && idleCount === 0 && totalCount >= maxPoolSize`)
 - `DB_POOL_WAITING_CONTENTION` (`WARNING`, `metrics.database.pool.waitingCount > 5`)
+- `HIGH_HTTP_5XX_RATE` (`CRITICAL`, HTTP 5xx ratio > `0.05` across >= 20 requests)
+- `DEPENDENCY_TIMEOUTS_ELEVATED` (`CRITICAL`, `metrics.dependencies.timeoutsTotal >= 3`)
 - `GET /ready` returning `503 NOT_READY` with `database.alive: false`
 
 ---
@@ -41,8 +44,8 @@
 ---
 
 ## 3. Mitigation & Safe Recovery
-1. **If primary PG is unreachable:** Verify managed PostgreSQL failover status / network ACLs / TLS certificate expiry (`DATABASE_SSL_REJECT_UNAUTHORIZED`). Do NOT disable TLS or switch `DATABASE_URL` to a superuser/migrator role.
-2. **If lock contention / stuck idle-in-transaction session:** Cancel or terminate only the confirmed stuck PID (`SELECT pg_terminate_backend(<pid>);`). Never run `UPDATE`/`DELETE` directly on `journal_entries`, `journal_lines`, `orders`, or `credit_notes`.
+1. **If primary PG is unreachable:** Verify managed PostgreSQL failover status / network ACLs / TLS certificate expiry (`DATABASE_SSL_REJECT_UNAUTHORIZED=true`). Do NOT disable TLS (`false`) or switch `DATABASE_URL` to a superuser/migrator role.
+2. **If lock contention / stuck idle-in-transaction session:** Cancel or terminate only the confirmed stuck PID (`SELECT pg_terminate_backend(<pid>);`). Never run `UPDATE`/`DELETE` directly on `general_ledger_entries`, `ledger_journal_batches`, `orders`, or `credit_notes`.
 3. **If connection pool saturation:** Verify `DATABASE_MAX_POOL_SIZE` against RDS/managed `max_connections` (or PgBouncer pool limit) and `DATABASE_STATEMENT_TIMEOUT_MS` (default `10000` ms).
 4. **If stuck migration advisory lock after dead runner:** Verify no `scripts/migrate.ts` container is live, then release via `SELECT pg_advisory_unlock(42424242);`.
 
@@ -50,5 +53,5 @@
 
 ## 4. Verification Before Closing
 - `GET /ready` returns `200 READY` with `database.alive: true`.
-- `DB_POOL_WAITING_CONTENTION` and `HIGH_HTTP_5XX_RATE` return `triggered: false`.
+- `DATABASE_UNAVAILABLE`, `DB_POOL_EXHAUSTION`, `DB_POOL_WAITING_CONTENTION`, and `HIGH_HTTP_5XX_RATE` return `triggered: false`.
 - Run read-only reconciliation (`GET /api/v1/admin/reconciliation/discrepancies`) to confirm zero lingering split-state rows.

@@ -21,7 +21,7 @@ QCOM is architected as a **Modular Monolith** in TypeScript / Node.js running on
 ## 2. Key Subsystems & Design Choices
 
 ### 2.1 Double-Entry General Ledger (`src/modules/ledger`)
-Every financial movement creates an immutable `journal_batches` record containing balanced `journal_entries`:
+Every financial movement creates an immutable `ledger_journal_batches` record containing balanced `general_ledger_entries`:
 - Total Debits must exactly equal Total Credits.
 - Uses decimal BigNumber representation to eliminate floating-point rounding errors.
 - Chart of Accounts (COA) covers Customer Receivables, Merchant Payables, Rider Payables, Platform Commissions, and Statutory Tax liabilities (CGST, SGST, IGST, TDS, TCS).

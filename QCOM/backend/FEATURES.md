@@ -21,7 +21,7 @@
 | **Payments** | Provider-Agnostic Abstraction | **IMPLEMENTED** | `PaymentProvider` interface, no gateway selected (by design), `MockPaymentProvider` sandbox |
 | **Payments** | Webhook Deduplication | **IMPLEMENTED** | `financialWebhookService.ts`, unique `event_id` constraints |
 | **Payments** | Distributed Recovery Worker | **IMPLEMENTED** | `financialRecoveryWorker.ts`, lease fencing, `computeWorkerBackoff` bounded jitter (`5s–30m`) & `metricsService.recordWorkerFailure()` |
-| **Settlement** | Double-Entry General Ledger | **IMPLEMENTED** | `ledgerService.ts`, balanced `journal_entries`, COA `5040` grant + proportional return reversal (`reversed_platform_subsidy`), `LEDGER_IMMUTABLE` triggers |
+| **Settlement** | Double-Entry General Ledger | **IMPLEMENTED** | `ledgerService.ts`, balanced `ledger_journal_batches`/`general_ledger_entries`, COA `5040` grant + proportional return reversal (`reversed_platform_subsidy`), `LEDGER_IMMUTABLE` triggers |
 | **Settlement** | Statutory Withholding (TDS/TCS)| **IMPLEMENTED**| Section 194-O / Sec 393 & Section 52 GST-TCS |
 | **Settlement** | Idempotent Payout, FIFO & Reversal | **IMPLEMENTED** | `sellerSettlementService.ts`, `riderPayoutService.ts`, FIFO `settled_amount`/`refunded_amount`, post-`PAID` reversal webhooks & `1040->2020` clawback offset |
 | **Reconciliation** | Automated Audit Checks (1–14J) | **IMPLEMENTED** | `paymentReconciliationService.ts` via read-only `getReportingPool()` (payments, COD `13–13F`, pricing/GST/coupons `14A–14D`, invoice/CN/refund/COA5040/GL `14E–14J`) |
@@ -29,10 +29,10 @@
 | **Delivery** | Doorstep OTP Handshake | **IMPLEMENTED** | Constant-time verification via `orders.delivery_otp`, server-derived COD collection (`partnerCompatibilityRoutes.ts`) |
 | **Realtime** | WebSocket Event Streaming | **IMPLEMENTED** | `/ws/v1`, channel authorization (`order:<id>`) |
 | **Realtime** | Ephemeral GPS Telemetry | **IMPLEMENTED** | 1-second ping memory/Redis broadcast (0 PG writes) |
-| **Database Security** | Least-Privilege Role Isolation | **IMPLEMENTED** | `Migration 033`, `scripts/provision-db-roles.ts` (`qcom_migrator`, `qcom_app_runtime` `NOSUPERUSER`, `qcom_readonly`), `qcom_internal` canary isolation |
-| **Backup & PITR** | Logical Dump/Restore & Staging WAL | **IMPLEMENTED** | `backup-postgres.sh`, `restore-postgres.sh`, `backup-restore-verify.ts`, `docker-compose.staging.yml` (`archive_mode=on`) |
-| **Auth & Privacy** | Zero-Downtime JWT Rotation & DPDP | **IMPLEMENTED** | `JWT_ACCESS_SECRET_PREVIOUS` overlap (`jwt.ts`), `customerService.ts` consents/data-export/erasure with active-liability blocking & deleted-account auth blocks |
-| **Observability** | Health, Drain, Metrics, Alerts & Runbooks | **IMPLEMENTED** | `/health/live`, `/ready` (`503 DRAINING` & prod redaction), `/api/v1/admin/observability/*`, `requestLogger`/`auditService` redaction, `runbooks/01–10` |
-| **External Payment**| Live Production Gateway Call | **NOT IMPLEMENTED**| By design (`PAYMENT_MODE=none`). Mock sandbox active; live keys unconfigured |
+| **Database Security** | Least-Privilege Role Isolation | **IMPLEMENTED** | `Migrations 033 & 034`, `scripts/provision-db-roles.ts` (`qcom_migrator`, `qcom_app_runtime` `NOSUPERUSER`, `qcom_readonly`), `qcom_internal` canary & `DELETE`/`TRUNCATE` revocations |
+| **Backup & PITR** | Logical Dump/Restore & Real Container WAL/PITR | **IMPLEMENTED** | `backup-postgres.sh`, `restore-postgres.sh`, `backup-restore-verify.ts`, `pitr-verify.ts` (real container `pg_basebackup` + WAL cutoff), `docker-compose.staging.yml` (`archive_mode=on`); cloud PITR still external |
+| **Auth & Privacy** | Zero-Downtime JWT Rotation, Strict Env & DPDP | **IMPLEMENTED** | `JWT_ACCESS_SECRET_PREVIOUS` overlap (`jwt.ts`), Zod v4 (`^4.6.7`, 0 high/crit vulns) & strict production validation (`env.ts`), HSTS/`Permissions-Policy`, `customerService.ts` DPDP consents/export/erasure |
+| **Observability** | Health, Drain, Metrics, 21 Alerts, History & Runbooks | **IMPLEMENTED** | `/health/live`, `/ready` (`503 DRAINING` & prod redaction), `/api/v1/admin/observability/{metrics,alerts,alerts/history,readiness}`, `operational_alert_events`, HMAC-SHA256 webhook sink (`UNCONFIGURED` when unset), `runbooks/01–12` |
+| **External Payment**| Live Production Gateway Call | **NOT IMPLEMENTED**| By design (`PAYMENT_MODE=none`). Mock sandbox active in test/dev; live gateway unconfigured |
 | **e-Invoicing (IRP)** | Live NIC IRP IRN Submission | **NOT IMPLEMENTED**| `EINVOICING_ENABLED=false` yields `irn: null` & `NOT_APPLICABLE` (no fake IRN hashes) |
 | **MCP** | Model Context Protocol Server | **NOT IMPLEMENTED**| Not detected or implemented in codebase |

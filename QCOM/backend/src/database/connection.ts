@@ -149,6 +149,10 @@ export async function query<T = any>(text: string, params?: any[]): Promise<Quer
   } catch (err: any) {
     const duration = Date.now() - start;
     metricsService.recordDbQueryError();
+    const msg = String(err?.message || '').toLowerCase();
+    if (err?.code === '57014' || msg.includes('timeout') || msg.includes('econnrefused')) {
+      metricsService.recordDependencyTimeout('postgres');
+    }
     // Log query failure without leaking database password or credentials
     console.error(`[Database Query Error] [${duration}ms] Error: ${err.message}. SQL snippet: "${text.slice(0, 100)}..."`);
     throw err;
@@ -215,6 +219,10 @@ export async function transaction<T>(
     return result;
   } catch (err: any) {
     metricsService.recordDbTransaction(false, Date.now() - txStart);
+    const msg = String(err?.message || '').toLowerCase();
+    if (err?.code === '57014' || msg.includes('timeout') || msg.includes('econnrefused')) {
+      metricsService.recordDependencyTimeout('postgres');
+    }
     console.error('[Database Transaction Error]', err?.code || 'ERR', err?.message || err);
     try {
       await client.query('ROLLBACK');

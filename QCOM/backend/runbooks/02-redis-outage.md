@@ -2,7 +2,7 @@
 
 **Alert Triggers (`GET /api/v1/admin/observability/alerts`):**
 - `REDIS_UNHEALTHY` (`CRITICAL`, `cache.alive === false`)
-- Elevated `metrics.security.rateLimitUnavailableTotal` (`503 RATE_LIMIT_UNAVAILABLE`)
+- `RATE_LIMITER_UNAVAILABLE` (`CRITICAL`, `metrics.security.rateLimitUnavailableTotal > 0` — Redis failed on live requests, sensitive routes fail-closed `503`)
 
 ---
 

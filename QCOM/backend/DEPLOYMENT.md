@@ -38,11 +38,11 @@ Production **MUST NOT** run API traffic under a database owner, migrator, or sup
 
 ---
 
-## 3. Backup, PITR Archiving & Verification
-
-- **Logical Custom Dumps:** Use `scripts/backup-postgres.sh` + `scripts/restore-postgres.sh` (`pg_dump -Fc` + SHA-256 checksum verification + clean DB restore `--no-owner --no-privileges --exit-on-error`).
+## 3. Backup, WAL Archiving, PITR & RPO/RTO Targets
+- **Logical Custom Dumps:** Use `scripts/backup-postgres.sh` (`QCOM_BACKUP_DIR`) + `scripts/restore-postgres.sh <dump> <target_db_url>` (`pg_dump --format=custom` + SHA-256 checksum verification + clean DB restore `--no-owner --no-privileges --clean --if-exists --exit-on-error`).
 - **Staging Continuous WAL Archiving:** `docker-compose.staging.yml` configures `wal_level=replica`, `archive_mode=on`, `archive_timeout=60`, archiving WAL segments to `staging_pg_wal_archive`.
-- **Production Requirement:** Provision managed cloud automated daily backups + continuous encrypted WAL archiving to off-region object storage, and verify weekly via `npm --prefix QCOM/backend run db:backup:verify` against non-production restore targets.
+- **Isolated Container WAL + PITR Harness:** `npx tsx QCOM/backend/scripts/pitr-verify.ts` proves `pg_basebackup`, `pg_stat_archiver` WAL flushing, and sub-second timestamp recovery cutoff exclusion on ephemeral PostgreSQL 16.6 containers.
+- **RPO / RTO Boundaries:** Architectural targets are RPO <= 60s (`archive_timeout=60`) and RTO <= 15m (PITR) / 30m (logical restore), with `0` financial RPO on Redis loss (PG authoritative). **Cloud PITR is not provisioned in-repo** — live production requires managed cloud automated daily backups + off-region encrypted WAL archiving to object storage (`Object Lock`) + scheduled weekly non-prod restore drills (`Runbook 07`, `Runbook 08`, `Runbook 12`).
 
 ---
 
@@ -57,14 +57,21 @@ Production **MUST NOT** run API traffic under a database owner, migrator, or sup
 
 ---
 
-## 5. Observability & Incident Runbooks
+## 5. Observability, Alerting & Incident Runbooks
 
-- Authenticated Admin endpoints: `GET /api/v1/admin/observability/metrics` and `GET /api/v1/admin/observability/alerts`.
-- Follow runbooks `QCOM/backend/runbooks/01-postgresql-outage.md` through `10-security-incident-response.md` for triage, rollback, key rotation (`JWT_ACCESS_SECRET_PREVIOUS` zero-downtime overlap), and DPDP compliance operations.
+- Authenticated Admin endpoints: `GET /api/v1/admin/observability/metrics`, `GET /api/v1/admin/observability/alerts` (`?dispatch=true`), `GET /api/v1/admin/observability/alerts/history`, and `GET /api/v1/admin/observability/readiness`.
+- Triggered alerts persist to PostgreSQL `operational_alert_events` (`Migration 034`) with anti-storm cooldown (`ALERT_COOLDOWN_SECONDS`, default `300`s). External delivery remains honestly reported as `UNCONFIGURED` until `ALERT_WEBHOOK_URL` (`https://` required in prod) + `ALERT_WEBHOOK_SECRET` (>= 16 chars) are provisioned (`HMAC-SHA256` signed via `X-QCOM-Alert-Signature`).
+- Follow runbooks `QCOM/backend/runbooks/01-postgresql-outage.md` through `12-wal-pitr-and-disaster-recovery.md` for triage, backup/PITR recovery, alerting SLA escalation, key rotation (`JWT_ACCESS_SECRET_PREVIOUS` zero-downtime overlap), and DPDP compliance operations.
 
 ---
 
-## 6. Rollback & Pre-Cutover Checklist
+## 6. Rollback & Pre-Cutover Production Readiness Checklist
 
-- Before rolling back application code, confirm whether any forward migration altered schema destructively (QCOM migrations are strictly additive/backward-compatible). Restore from the pre-migration snapshot/PITR timestamp (`Runbook 08`) if schema rollback is required.
-- Ensure live cloud prerequisites are complete before setting live customer traffic: managed PostgreSQL (`NOSUPERUSER` roles provisioned), managed HA Redis (`>= 7.0.15`), external alert webhook routing, Legal/DPO approval of DPDP notice & SLA, Tax/CA approval of GST/HSN/credit-note settings, and `PAYMENT_MODE` gateway onboarding.
+- Before rolling back application code, confirm whether any forward migration altered schema destructively (QCOM migrations `001–034` are strictly additive/forward-only). Restore from the pre-migration snapshot/PITR timestamp (`Runbook 08` / `Runbook 12`) if schema rollback is required.
+- Live production cutover prerequisites (current status: **STAGING ONLY until satisfied**):
+  1. Managed PostgreSQL 16 Multi-AZ with `NOSUPERUSER` separated roles (`qcom_migrator`, `qcom_app_runtime`, `qcom_readonly`), `DATABASE_SSL_REJECT_UNAUTHORIZED=true`, automated daily snapshots, and off-region encrypted WAL PITR.
+  2. Managed Redis HA Cluster (`>= 7.0.15`) over `rediss://` with auth enabled.
+  3. External alert sink provisioned (`ALERT_WEBHOOK_URL` + `ALERT_WEBHOOK_SECRET`) + on-call paging verified live.
+  4. Legal/DPO sign-off on DPDP privacy notice copy, grievance officer workflow, and retention policy.
+  5. Tax Counsel / Chartered Accountant sign-off on HSN/SAC catalog audit, Section 34 credit notes, promotional subsidy accounting, and IRP e-invoicing threshold readiness.
+  6. Founder PSP selection & legal/KYC onboarding (`PAYMENT_MODE=none` stays fail-closed until onboarded).

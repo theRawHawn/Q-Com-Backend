@@ -1,26 +1,28 @@
 # Runbook 03 — Background Worker Failure & Outbox Dead-Letter Backlog
 
 **Alert Triggers (`GET /api/v1/admin/observability/alerts`):**
+- `BACKGROUND_WORKER_STOPPED` (`CRITICAL`, active worker heartbeat stale > threshold)
+- `OUTBOX_PENDING_BACKLOG` (`WARNING` >= 500, `CRITICAL` >= 5000 on `metrics.queues.outboxPending`)
+- `REPEATED_WORKER_FAILURES` (`CRITICAL`, `metrics.workers.workerFailuresTotal >= 5`)
 - `OUTBOX_DEAD_LETTER_BACKLOG` (`CRITICAL`, `metrics.queues.outboxDeadLetter > 0`)
-- Elevated `metrics.workers.workerFailuresTotal` or growing `metrics.queues.outboxPending`
 
 ---
 
 ## 1. Architecture Context
-- **Outbox Relayer (`src/modules/outbox/outboxService.ts`):** Uses lease-fenced PostgreSQL polling (`idx_outbox_status_next_attempt`) with bounded jittered exponential backoff and `dead_letter` after max retries (`FAILED` / `DEAD_LETTER`). Core domain consumers (`ORDER_CREATED`, `OrderPlaced`, `OrderCancelled`, `PaymentConfirmed`, `ReturnCompleted`, etc.) are registered idempotently on startup (`registerCoreConsumersIdempotent()`).
-- **Financial Recovery Worker (`src/modules/recovery/financialRecoveryWorker.ts`):** Claims expired leases with bounded jitter backoff (`computeWorkerBackoff`: `5s` min to `30m` max) and records worker errors via `metricsService.recordWorkerFailure()`.
+- **Outbox Relayer (`src/modules/outbox/outboxService.ts`):** Uses lease-fenced PostgreSQL polling (`idx_outbox_pending_lease` / `idx_outbox_status_next_attempt`) with bounded jittered exponential backoff and `DEAD_LETTER` after max retries (`attempt_count`), plus active worker heartbeat tracking (`metricsService.recordWorkerHeartbeat('outbox_relayer')`). Core domain consumers (`ORDER_CREATED`, `OrderPlaced`, `OrderCancelled`, `PaymentConfirmed`, `ReturnCompleted`, etc.) are registered idempotently on startup (`registerCoreConsumersIdempotent()`).
+- **Financial Recovery Worker (`src/modules/recovery/financialRecoveryWorker.ts`):** Claims expired leases with bounded jitter backoff (`computeWorkerBackoff`: `5s` min to `30m` max), records heartbeats (`financial_recovery_worker`), and records worker errors via `metricsService.recordWorkerFailure()`.
 - **Inventory Reservation Reaper:** Reaps expired `inventory_reservations` on a 30s `.unref()` interval cleanly drained on `SIGTERM`.
 
 ---
 
 ## 2. Diagnosis Steps
-1. Inspect queue metrics via `GET /api/v1/admin/observability/metrics`.
-2. Query dead-lettered and retrying outbox events using `qcom_readonly` (`DATABASE_REPORTING_URL`):
+1. Inspect queue and worker heartbeat metrics via `GET /api/v1/admin/observability/metrics`.
+2. Query dead-lettered and failing outbox events using `qcom_readonly` (`DATABASE_REPORTING_URL`):
    ```sql
-   SELECT id, event_type, aggregate_type, aggregate_id, status, retry_count, last_error, updated_at
+   SELECT id, event_type, aggregate_type, aggregate_id, status, attempt_count, last_error, created_at, next_attempt_at
    FROM outbox_events
    WHERE status IN ('DEAD_LETTER', 'FAILED')
-   ORDER BY updated_at DESC
+   ORDER BY next_attempt_at DESC NULLS LAST, created_at DESC
    LIMIT 50;
    ```
 3. Check if `last_error` shows `NO_REGISTERED_CONSUMER:<eventType>` vs transient downstream failure (DB timeout, WebSocket fanout, etc.).
@@ -33,9 +35,9 @@
    ```sql
    UPDATE outbox_events
    SET status = 'PENDING',
-       retry_count = 0,
+       attempt_count = 0,
        next_attempt_at = NOW(),
-       lease_owner = NULL,
+       lease_token = NULL,
        lease_expires_at = NULL
    WHERE id = '<verified-event-uuid>'
      AND status = 'DEAD_LETTER';
@@ -46,4 +48,5 @@
 
 ## 4. Verification Before Closing
 - `metrics.queues.outboxDeadLetter === 0` (`OUTBOX_DEAD_LETTER_BACKLOG` returns `triggered: false`).
+- `BACKGROUND_WORKER_STOPPED` and `OUTBOX_PENDING_BACKLOG` return `triggered: false`.
 - `outboxPending` drains back to baseline (< 10 during idle traffic).

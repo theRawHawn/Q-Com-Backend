@@ -416,6 +416,7 @@ async function runPostgresChecks(
       assert.ok(applied.some((name) => name.startsWith('031_')), 'Fresh database must apply migration 031.');
       assert.ok(applied.some((name) => name.startsWith('032_')), 'Fresh database must apply migration 032.');
       assert.ok(applied.some((name) => name.startsWith('033_')), 'Fresh database must apply migration 033.');
+      assert.ok(applied.some((name) => name.startsWith('034_')), 'Fresh database must apply migration 034.');
       assert.deepEqual(await runMigrations({ poolOverride: freshPool }), [], 'A migration rerun must apply no changes.');
 
       const previousFiles = migrationFiles.filter((migration) => Number(migration.version) < 25);
@@ -445,6 +446,12 @@ async function runPostgresChecks(
       assert.ok(upgradeApplied.some((name) => name.startsWith('031_')), 'Upgrade must apply migration 031.');
       assert.ok(upgradeApplied.some((name) => name.startsWith('032_')), 'Upgrade must apply migration 032.');
       assert.ok(upgradeApplied.some((name) => name.startsWith('033_')), 'Upgrade must apply migration 033.');
+      assert.ok(upgradeApplied.some((name) => name.startsWith('034_')), 'Upgrade must apply migration 034.');
+      const upgradedAlertTable = await upgradePool.query<{ table_name: string }>(
+        `SELECT table_name FROM information_schema.tables
+         WHERE table_schema = current_schema() AND table_name = 'operational_alert_events'`
+      );
+      assert.equal(upgradedAlertTable.rowCount, 1, 'Migration 034 operational_alert_events table must exist on upgraded DB.');
       const upgradedTripIndexes = await upgradePool.query<{ indexname: string }>(
         `SELECT indexname FROM pg_indexes
          WHERE schemaname = current_schema()
@@ -607,8 +614,16 @@ async function runPostgresChecks(
         redisModule,
         redisUrl,
       });
+      await runSprint16_3ProductionReadinessChecks({
+        adminUrl,
+        adminPool,
+        freshName,
+        freshPool,
+        redisModule,
+        redisUrl,
+      });
 
-      console.log('PostgreSQL 16 fresh/upgrade migrations, Sprint 15.7/15.8/15.9/16.0/16.1/16.2 privilege isolation, backup/restore & 15 failure-injection checks passed.');
+      console.log('PostgreSQL 16 fresh/upgrade migrations (001-034), Sprint 15.7-16.3 privilege isolation, backup/restore, WAL/PITR, alerting & benchmark checks passed.');
     } finally {
       setPool(null);
       await Promise.all([freshPool.end(), upgradePool.end()]);
@@ -2117,9 +2132,33 @@ async function runSprint16_2PostgresAndResilienceChecks(ctx: {
       assert.equal(restoreReport.corruptedBackupRejected, true, 'Scenario 11: Corrupted dump must be rejected.');
       assert.ok(restoreReport.postMutationOriginalCounts.orders === restoreReport.preBackupCounts.orders + 1);
       assert.equal(restoreReport.restoredCounts.orders, restoreReport.preBackupCounts.orders, 'Scenario 12: Restored orders must match pre-backup snapshot.');
+      assert.ok(restoreReport.extensionsVerified.includes('uuid-ossp'));
+      assert.ok(restoreReport.extensionsVerified.includes('pgcrypto'));
+      assert.ok(restoreReport.extensionsVerified.includes('btree_gist'));
+      assert.equal(restoreReport.ledgerImmutabilityTriggerVerified, true, 'Restored DB must actively enforce LEDGER_IMMUTABLE trigger.');
+      assert.equal(restoreReport.appReadinessVerified, true, 'Restored DB must pass application readiness probe.');
+      assert.ok(restoreReport.constraintsParity.restoredCount >= restoreReport.constraintsParity.sourceCount);
+      assert.ok(restoreReport.indexesParity.restoredCount >= restoreReport.indexesParity.sourceCount);
+      assert.ok(restoreReport.triggersParity.restoredCount >= restoreReport.triggersParity.sourceCount);
+      assert.ok(restoreReport.functionsParity.restoredCount >= restoreReport.functionsParity.sourceCount);
       const postOrdInRestored = await restorePool.query(`SELECT id FROM orders WHERE id = $1`, [postBackupOrderId]);
       assert.equal(postOrdInRestored.rowCount, 0, 'Post-backup committed order must not exist in pre-backup restored snapshot.');
       console.log(`✓ Workstream B: pg_dump (${restoreReport.backupBytes} bytes, mode=${restoreReport.mode}) & pg_restore verified in ${restoreReport.restoreDurationMs}ms.`);
+      console.log('[PG16-16.3 BACKUP SUMMARY]', JSON.stringify({
+        backupBytes: restoreReport.backupBytes,
+        backupDurationMs: restoreReport.backupDurationMs,
+        restoreDurationMs: restoreReport.restoreDurationMs,
+        mode: restoreReport.mode,
+        corruptedBackupRejected: restoreReport.corruptedBackupRejected,
+        constraintsParity: restoreReport.constraintsParity,
+        indexesParity: restoreReport.indexesParity,
+        triggersParity: restoreReport.triggersParity,
+        functionsParity: restoreReport.functionsParity,
+        schemaMigrationsParity: restoreReport.schemaMigrationsParity,
+        ledgerImmutabilityTriggerVerified: restoreReport.ledgerImmutabilityTriggerVerified,
+        appReadinessVerified: restoreReport.appReadinessVerified,
+        reconciliationDiscrepanciesFound: restoreReport.reconciliationDiscrepanciesFound,
+      }));
     } finally {
       await restorePool.end();
     }
@@ -2406,6 +2445,224 @@ async function runSprint16_2PostgresAndResilienceChecks(ctx: {
   } finally {
     await appRuntimePool.end();
     await readOnlyPool.end();
+  }
+}
+
+async function runSprint16_3ProductionReadinessChecks(ctx: {
+  adminUrl: URL;
+  adminPool: import('pg').Pool;
+  freshName: string;
+  freshPool: import('pg').Pool;
+  redisModule: typeof import('../../src/database/redis.js');
+  redisUrl: URL;
+}): Promise<void> {
+  const { adminUrl, adminPool, freshName, freshPool } = ctx;
+  const pgMod = await import('pg');
+  const http = await import('node:http');
+  const crypto = await import('node:crypto');
+  const { setPool } = await import('../../src/database/connection.js');
+  const {
+    provisionLeastPrivilegeRoles,
+    applyPostMigrationRoleGrants,
+    buildRoleConnectionUrl,
+  } = await import('../../scripts/provision-db-roles.js');
+  const { alertService } = await import('../../src/modules/observability/alertService.js');
+  const { metricsService } = await import('../../src/modules/observability/metricsService.js');
+  const { executeRealContainerPitrVerification } = await import('../../scripts/pitr-verify.js');
+  const { runCapacityWorkloadBenchmark } = await import('../../scripts/capacity-benchmark.js');
+
+  console.log('[PG16-16.3] Verifying Migration 034 tightened least-privilege boundaries on PostgreSQL 16.6...');
+  const passwords = {
+    migratorPassword: `mig_${crypto.randomBytes(10).toString('hex')}`,
+    appRuntimePassword: `app_${crypto.randomBytes(10).toString('hex')}`,
+    readOnlyPassword: `ro_${crypto.randomBytes(10).toString('hex')}`,
+  };
+  await provisionLeastPrivilegeRoles(adminPool, freshName, passwords);
+  await applyPostMigrationRoleGrants(freshPool);
+
+  const appPool = new pgMod.default.Pool({
+    connectionString: buildRoleConnectionUrl(adminUrl.toString(), 'qcom_app_runtime', passwords.appRuntimePassword, freshName),
+    max: 3,
+  });
+  const roPool = new pgMod.default.Pool({
+    connectionString: buildRoleConnectionUrl(adminUrl.toString(), 'qcom_readonly', passwords.readOnlyPassword, freshName),
+    max: 2,
+  });
+
+  try {
+    // Tightened runtime boundary: DELETE/TRUNCATE blocked on core financial/audit/alert tables; schema_migrations inaccessible
+    for (const sql of [
+      `DELETE FROM public.orders WHERE id = '${crypto.randomUUID()}'`,
+      `DELETE FROM public.invoices WHERE id = '${crypto.randomUUID()}'`,
+      `DELETE FROM public.credit_notes WHERE id = '${crypto.randomUUID()}'`,
+      `DELETE FROM public.audit_logs WHERE id = '${crypto.randomUUID()}'`,
+      `DELETE FROM public.payment_intents WHERE id = '${crypto.randomUUID()}'`,
+      `DELETE FROM public.refunds WHERE id = '${crypto.randomUUID()}'`,
+      `DELETE FROM public.cod_collections WHERE id = '${crypto.randomUUID()}'`,
+      `DELETE FROM public.cod_remittances WHERE id = '${crypto.randomUUID()}'`,
+      `DELETE FROM public.operational_alert_events WHERE id = '${crypto.randomUUID()}'`,
+      `SELECT version FROM public.schema_migrations LIMIT 1`,
+    ]) {
+      await assert.rejects(
+        () => appPool.query(sql),
+        (err: any) => err?.code === '42501' || /permission denied/i.test(String(err?.message || '')),
+        `Migration 034 must deny qcom_app_runtime: ${sql}`
+      );
+    }
+
+    // Tightened read-only PII/webhook boundary
+    for (const sql of [
+      `SELECT * FROM public.webhook_events LIMIT 1`,
+      `SELECT password_hash FROM public.users LIMIT 1`,
+      `SELECT phone, email FROM public.users LIMIT 1`,
+    ]) {
+      await assert.rejects(
+        () => roPool.query(sql),
+        (err: any) => err?.code === '42501' || /permission denied/i.test(String(err?.message || '')),
+        `Migration 034 must deny qcom_readonly PII/webhook read: ${sql}`
+      );
+    }
+    const roSafeUsers = await roPool.query(`SELECT id, name, account_type FROM public.users LIMIT 1`);
+    assert.ok(roSafeUsers.rows.length >= 1, 'qcom_readonly must read non-PII columns on users cleanly.');
+    console.log('✓ [PG16-16.3] Tightened Migration 034 PostgreSQL 16 role boundaries verified.');
+
+    // Durable PostgreSQL alerting lifecycle + real HMAC HTTP webhook sink + cooldown + non-fatal failure
+    setPool(freshPool);
+    alertService.resetForTest();
+    metricsService.resetForTest();
+    const webhookHits: Array<{ sig: string; ts: string; raw: string; body: any }> = [];
+    const whSecret = 'pg16_it_alert_hmac_secret_2026_123456';
+    const whSrv = http.createServer((req, res) => {
+      const chunks: Buffer[] = [];
+      req.on('data', (c) => chunks.push(c));
+      req.on('end', () => {
+        const raw = Buffer.concat(chunks).toString('utf8');
+        webhookHits.push({
+          sig: String(req.headers['x-qcom-alert-signature'] || ''),
+          ts: String(req.headers['x-qcom-alert-timestamp'] || ''),
+          raw,
+          body: JSON.parse(raw),
+        });
+        res.statusCode = 200;
+        res.end('ok');
+      });
+    });
+    await new Promise<void>((resolve) => whSrv.listen(0, '127.0.0.1', resolve));
+    const whAddr = whSrv.address() as { port: number };
+    const whUrl = `http://127.0.0.1:${whAddr.port}/alert-sink`;
+
+    try {
+      const testAlert = {
+        id: 'PG16_S163_ALERT_DURABILITY',
+        category: 'FINANCIAL' as const,
+        severity: 'CRITICAL' as const,
+        triggered: true,
+        currentValue: 3,
+        threshold: 0,
+        message: 'Real PG 16 alerting lifecycle check',
+        runbook: 'runbooks/06-cod-reconciliation.md',
+        escalationTier: 'FINANCE_ONCALL',
+      };
+      const firstDispatch = await alertService.evaluateAndDispatchAlerts({
+        alerts: [testAlert],
+        poolOverride: freshPool,
+        webhookUrlOverride: whUrl,
+        webhookSecretOverride: whSecret,
+        cooldownSecondsOverride: 300,
+      });
+      assert.equal(firstDispatch.dispatchedCount, 1);
+      assert.equal(firstDispatch.outcomes[0].persistedToDb, true);
+      assert.equal(webhookHits.length, 1);
+      const expectedHmac =
+        'sha256=' + crypto.createHmac('sha256', whSecret).update(`${webhookHits[0].ts}.${webhookHits[0].raw}`).digest('hex');
+      assert.equal(webhookHits[0].sig, expectedHmac);
+
+      const secondDispatch = await alertService.evaluateAndDispatchAlerts({
+        alerts: [testAlert],
+        poolOverride: freshPool,
+        webhookUrlOverride: whUrl,
+        webhookSecretOverride: whSecret,
+        cooldownSecondsOverride: 300,
+      });
+      assert.equal(secondDispatch.suppressedCount, 1);
+      assert.equal(webhookHits.length, 1);
+
+      const dbRow = (
+        await freshPool.query(
+          `SELECT status, delivery_status, suppressed_count FROM operational_alert_events WHERE dedupe_key = 'ALERT:PG16_S163_ALERT_DURABILITY'`
+        )
+      ).rows[0];
+      assert.equal(dbRow.status, 'FIRING');
+      assert.equal(dbRow.delivery_status, 'SUPPRESSED_COOLDOWN');
+      assert.equal(Number(dbRow.suppressed_count), 1);
+
+      await alertService.evaluateAndDispatchAlerts({
+        alerts: [{ ...testAlert, triggered: false, currentValue: 0 }],
+        poolOverride: freshPool,
+      });
+      const resolvedRow = (
+        await freshPool.query(
+          `SELECT status, resolved_at FROM operational_alert_events WHERE dedupe_key = 'ALERT:PG16_S163_ALERT_DURABILITY'`
+        )
+      ).rows[0];
+      assert.equal(resolvedRow.status, 'RESOLVED');
+      assert.ok(resolvedRow.resolved_at);
+
+      // Unreachable sink fails safely without throwing
+      const failedSink = await alertService.evaluateAndDispatchAlerts({
+        alerts: [{ ...testAlert, id: 'PG16_S163_UNREACHABLE_SINK' }],
+        poolOverride: freshPool,
+        webhookUrlOverride: 'http://127.0.0.1:1/unreachable',
+        webhookSecretOverride: whSecret,
+        maxRetriesOverride: 0,
+        timeoutMsOverride: 500,
+      });
+      assert.equal(failedSink.failedDeliveryCount, 1);
+      assert.equal(failedSink.outcomes[0].deliveryStatus, 'FAILED');
+    } finally {
+      await new Promise<void>((resolve) => whSrv.close(() => resolve()));
+    }
+    console.log('✓ [PG16-16.3] Durable PostgreSQL 16 alerting, HMAC signing, cooldown suppression & outage tolerance verified.');
+
+    // Real isolated PostgreSQL 16.6 WAL archiving & PITR drill
+    if (process.env.SKIP_DOCKER_PITR !== '1') {
+      console.log('[PG16-16.3] Executing real isolated PG 16.6 WAL archiving & PITR drill...');
+      const pitrRes = await executeRealContainerPitrVerification();
+      assert.equal(pitrRes.preBaseBackupBatchPresent, true);
+      assert.equal(pitrRes.postBaseBackupPreTargetBatchPresent, true);
+      assert.equal(pitrRes.postTargetBatchExcluded, true);
+      assert.equal(pitrRes.glDoubleEntryBalanced, true);
+      assert.equal(pitrRes.ledgerImmutabilityEnforced, true);
+      assert.equal(pitrRes.walArchiverFailedCount, 0);
+      assert.ok(pitrRes.walSegmentsArchivedCount >= 1);
+      console.log('[PG16-16.3 PITR RESULT]', JSON.stringify(pitrRes));
+    }
+
+    // Real HTTP & Outbox workload benchmark on isolated PG 16.6 + Redis 7.0.15
+    console.log('[PG16-16.3] Executing real HTTP & Outbox capacity benchmark...');
+    setPool(freshPool);
+    const benchRes = await runCapacityWorkloadBenchmark(freshPool);
+    assert.equal(benchRes.http5xxCount, 0, 'Capacity workload benchmark must record zero HTTP 5xx errors.');
+    assert.equal(benchRes.http2xxCount, benchRes.totalHttpRequests, 'All HTTP benchmark requests must return 2xx.');
+    assert.equal(benchRes.workerOutboxBenchmark.eventsStagedAndProcessed, 50);
+    console.log('[PG16-16.3 BENCHMARK RESULT]', JSON.stringify(benchRes));
+
+    // Final GL double-entry balance regression check after all integration drills
+    const glCheck = await freshPool.query<{ dr: string; cr: string }>(
+      `SELECT
+         COALESCE(SUM(CASE WHEN entry_side = 'DEBIT' THEN amount ELSE 0 END), 0)::text AS dr,
+         COALESCE(SUM(CASE WHEN entry_side = 'CREDIT' THEN amount ELSE 0 END), 0)::text AS cr
+       FROM general_ledger_entries`
+    );
+    assert.equal(
+      Number(glCheck.rows[0].dr).toFixed(2),
+      Number(glCheck.rows[0].cr).toFixed(2),
+      'Global General Ledger debits and credits must remain strictly balanced after all real-service integration scenarios.'
+    );
+    console.log('✓ [PG16-16.3] Global GL double-entry invariant balanced across all real-service tests.');
+  } finally {
+    await appPool.end();
+    await roPool.end();
   }
 }
 

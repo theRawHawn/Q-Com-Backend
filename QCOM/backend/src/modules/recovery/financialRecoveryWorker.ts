@@ -125,6 +125,7 @@ export class FinancialRecoveryWorker {
     }
 
     this.isRunning = true;
+    metricsService.registerWorker('recovery', Math.max(this.pollIntervalMs * 6, 120000));
     console.log(`[FinancialRecoveryWorker] Started on worker '${this.workerId}' (Poll: ${this.pollIntervalMs}ms, Lease: ${this.leaseDurationSec}s, MaxAttempts: ${this.maxAttempts})`);
 
     this.timer = setInterval(async () => {
@@ -144,6 +145,7 @@ export class FinancialRecoveryWorker {
   public async stop(): Promise<void> {
     if (!this.isRunning) return;
     this.isRunning = false;
+    metricsService.unregisterWorker('recovery');
 
     if (this.timer) {
       clearInterval(this.timer);
@@ -168,6 +170,7 @@ export class FinancialRecoveryWorker {
     const cycleId = `cycle_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`;
     this.stats.runs++;
     this.stats.lastRunAt = new Date().toISOString();
+    metricsService.recordWorkerHeartbeat('recovery');
 
     const summary: RecoveryCycleSummary = {
       cycleId,

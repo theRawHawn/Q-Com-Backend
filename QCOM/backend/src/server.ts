@@ -105,7 +105,9 @@ const server = app.listen(env.PORT, async () => {
 
   // Start inventory reservation expiry reaper
   if (env.NODE_ENV !== 'test') {
+    metricsService.registerWorker('inventory_reaper', 120000);
     inventoryReaperTimer = setInterval(async () => {
+      metricsService.recordWorkerHeartbeat('inventory_reaper');
       try {
         await inventoryService.reapExpiredReservations(50);
       } catch (err: any) {
@@ -172,6 +174,7 @@ async function handleShutdown(signal: string) {
     clearInterval(inventoryReaperTimer);
     inventoryReaperTimer = null;
   }
+  metricsService.unregisterWorker('inventory_reaper');
 
   const forceTimer = setTimeout(() => {
     console.error('[QCOM Backend] Graceful shutdown timeout exceeded. Forcing process exit.');

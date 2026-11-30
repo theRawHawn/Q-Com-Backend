@@ -1,8 +1,8 @@
 # QCOM Authentication, Authorization & Security Architecture (AUTH)
 
 **Compliance Standard:** High-Security Zero-Trust Architecture  
-**Verification Decision:** `VERIFIED IN SPRINT 16.2 CI (PG16.6 + REDIS 7.0.15)`  
-**Last Audit:** Sprint 16.2 Production Security, Privilege Isolation & Operational Resilience
+**Verification Decision:** `VERIFIED IN SPRINT 16.3 CI (PG16.6 + REDIS 7.0.15)`  
+**Last Audit:** Sprint 16.3 Production Infrastructure Readiness, Zod v4 Remediation & Privilege Isolation
 
 ---
 

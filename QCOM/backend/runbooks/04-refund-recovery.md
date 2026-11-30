@@ -1,7 +1,8 @@
 # Runbook 04 — Stuck & Failed Refund Recovery
 
 **Alert Triggers (`GET /api/v1/admin/observability/alerts`):**
-- `STALE_PROCESSING_REFUNDS` (`CRITICAL`, `metrics.queues.staleProcessingRefunds > 0` — refunds in `PROCESSING` > 5 minutes)
+- `STALE_PROCESSING_REFUNDS` (`CRITICAL`, `metrics.queues.staleProcessingRefunds > 0` or `failedRefundsRequiringReview > 0`)
+- `CRITICAL_RECONCILIATION_DISCREPANCIES` (`CRITICAL`, high/critical discrepancies or stuck payment intents > 5m)
 
 ---
 
@@ -19,14 +20,19 @@
    SELECT r.id, r.order_id, r.payment_intent_id, r.amount, r.status, r.refund_type,
           r.reason_code, r.created_at, r.updated_at, r.failure_reason
    FROM refunds r
-   WHERE r.status IN ('PROCESSING', 'FAILED', 'RECONCILIATION_REQUIRED')
+   WHERE r.status IN ('PROCESSING', 'FAILED') OR COALESCE(r.requires_manual_review, FALSE) = TRUE
    ORDER BY r.created_at ASC
    LIMIT 50;
    ```
 2. Check associated `payment_intent_recovery_leases` and `reconciliation_discrepancies`:
    ```sql
-   SELECT * FROM payment_intent_recovery_leases WHERE expires_at > NOW() - INTERVAL '1 hour';
-   SELECT * FROM reconciliation_discrepancies WHERE entity_type = 'REFUND' AND status IN ('OPEN', 'REQUIRES_REVIEW');
+   SELECT * FROM payment_intent_recovery_leases WHERE lease_expires_at > NOW() - INTERVAL '1 hour';
+   SELECT discrepancy_key, category, severity, status, order_id, refund_id, expected_amount, actual_amount, detected_at
+   FROM reconciliation_discrepancies
+   WHERE (refund_id IS NOT NULL OR category LIKE 'REFUND_%')
+     AND status IN ('OPEN', 'REQUIRES_REVIEW')
+   ORDER BY detected_at DESC
+   LIMIT 50;
    ```
 
 ---
@@ -36,11 +42,11 @@
    - Wait for `financialRecoveryWorker` (`computeWorkerBackoff` up to 30m max, 5m lease window) OR verify provider status against authoritative reference before manually transitioning state.
    - Retry via the idempotent refund/return endpoint using the same `returnId`/`idempotencyKey` — existing `COMPLETED` refunds are reused cleanly without double-refunding.
 2. **Post-`PAID` settlement collision or shortfall:**
-   - Verify whether seller payout clawback (`1040 -> 2020`) was automatically created in `journal_entries`. Never delete `refunds` or `credit_notes` rows.
-3. **Never write raw `UPDATE refunds SET status = 'COMPLETED'`** without matching balanced ledger entries (`journal_entries` / `journal_lines`).
+   - Verify whether seller payout clawback (`1040 -> 2020`) was automatically created in `general_ledger_entries`. Never delete `refunds` or `credit_notes` rows.
+3. **Never write raw `UPDATE refunds SET status = 'COMPLETED'`** without matching balanced ledger entries (`ledger_journal_batches` / `general_ledger_entries`).
 
 ---
 
 ## 4. Verification Before Closing
 - `metrics.queues.staleProcessingRefunds === 0` (`STALE_PROCESSING_REFUNDS` clears).
-- Run reconciliation (`POST /api/v1/admin/reconciliation/run` or Checks `1–14J`) and confirm zero `UNBALANCED_JOURNAL_BATCH` or `CREDIT_NOTE_INTEGRITY_DRIFT` findings for the affected `order_id`.
+- Run reconciliation (`POST /api/v1/admin/reconciliation/payments/run`) and confirm zero `UNBALANCED_JOURNAL_BATCH` or `CREDIT_NOTE_INTEGRITY_DRIFT` findings for the affected `order_id`.

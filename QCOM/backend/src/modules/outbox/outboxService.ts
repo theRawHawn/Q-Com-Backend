@@ -292,7 +292,9 @@ export class OutboxService {
    */
   public startOutboxRelayer(intervalMs: number = 1000): void {
     if (this.relayerTimer) return;
+    metricsService.registerWorker('outbox', Math.max(intervalMs * 10, 60000));
     this.relayerTimer = setInterval(async () => {
+      metricsService.recordWorkerHeartbeat('outbox');
       if (this.isProcessing) return;
       this.isProcessing = true;
       const batchPromise = this.processOutboxBatch(50);
@@ -314,6 +316,7 @@ export class OutboxService {
    * Gracefully stops background outbox polling relayer, awaiting any in-flight batch.
    */
   public async stopOutboxRelayer(): Promise<void> {
+    metricsService.unregisterWorker('outbox');
     if (this.relayerTimer) {
       clearInterval(this.relayerTimer);
       this.relayerTimer = null;
