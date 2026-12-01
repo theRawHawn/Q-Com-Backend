@@ -8,7 +8,7 @@ on:
 
 jobs:
   test:
-    name: All 63 Test Suites & Infrastructure Verification
+    name: All 64 Test Suites & Infrastructure Verification
     runs-on: ubuntu-latest
 
     services:
@@ -83,17 +83,65 @@ jobs:
           NODE_PATH: ${{ github.workspace }}/QCOM/backend/node_modules:${{ github.workspace }}/node_modules
         run: npx tsx QCOM/backend/scripts/seed.ts
 
-      - name: Run all 63 backend automated test suites
+      - name: Run all 64 backend automated test suites
         env:
           NODE_PATH: ${{ github.workspace }}/QCOM/backend/node_modules:${{ github.workspace }}/node_modules
         run: npx tsx QCOM/backend/tests/run-all-tests.ts
 
-      - name: Run typecheck, lint and build (root and backend)
+      - name: Run typecheck, lint and build (root and backend dist)
         run: |
           npx tsc --noEmit
           npm run lint
           npm --prefix QCOM/backend run build
+          npm --prefix QCOM/backend run build:dist
           npm run build
+
+      - name: Build and verify standalone backend Docker container
+        run: |
+          docker build -f QCOM/backend/Dockerfile -t qcom-backend:ci-check QCOM/backend
+          CONTAINER_USER="$(docker run --rm --entrypoint id qcom-backend:ci-check -un)"
+          echo "Container runtime user: $CONTAINER_USER"
+          test "$CONTAINER_USER" = "node"
+          docker run --rm --entrypoint sh qcom-backend:ci-check -c '
+            set -e
+            test ! -d /app/tests
+            test ! -d /app/runbooks
+            test ! -f /app/.env
+            test ! -d /app/node_modules/tsx
+            test ! -d /app/node_modules/pg-mem
+            test ! -d /app/node_modules/typescript
+            test -f /app/dist/src/server.js
+            test -f /app/dist/scripts/migrate.js
+            test -d /app/migrations
+          '
+          docker run --rm --entrypoint node \
+            -e NODE_ENV=production \
+            -e DEPLOYMENT_STAGE=staging \
+            -e DATABASE_URL="postgresql://qcom_app_runtime:StrongStagingPass1234@stg-db.internal:5432/qcom_stg" \
+            -e DATABASE_MIGRATION_URL="postgresql://qcom_migrator:StrongMigPass1234@stg-db.internal:5432/qcom_stg" \
+            -e DATABASE_REPORTING_URL="postgresql://qcom_readonly:StrongRoPass1234@stg-db.internal:5432/qcom_stg" \
+            -e REDIS_URL="rediss://:StrongRedisPass1234@stg-redis.internal:6379/0" \
+            -e JWT_SECRET="staging_ci_jwt_secret_minimum_32_characters_01" \
+            -e JWT_ACCESS_SECRET="staging_ci_access_secret_minimum_32_chars_02" \
+            -e JWT_REFRESH_SECRET="staging_ci_refresh_secret_minimum_32_chars_03" \
+            -e PAYMENT_MODE=none \
+            -e COD_ONLY_MODE=true \
+            -e TELEPHONY_MODE=twilio \
+            -e CORS_ALLOWED_ORIGINS="https://stg.qcom.example" \
+            -e PAYMENT_WEBHOOK_SECRET="staging_webhook_secret_min_32_characters_04" \
+            -e PAYMENT_SECRET="staging_payment_secret_min_32_characters_05" \
+            qcom-backend:ci-check -e "
+            import('./dist/src/app.js')
+              .then(() => import('ioredis'))
+              .then(() => import('./dist/src/database/migrator.js'))
+              .then((m) => {
+                const files = m.getMigrationFiles();
+                console.log('CONTAINER_MIGRATIONS_COUNT=' + files.length);
+                if (files.length < 34) process.exit(1);
+                console.log('CONTAINER_ESM_AND_IOREDIS_OK');
+              });
+          "
+          docker rmi qcom-backend:ci-check || true
 
   real-services-integration:
     name: Real-Services Integration Harness (PG 16 & Redis 7.0.15)
