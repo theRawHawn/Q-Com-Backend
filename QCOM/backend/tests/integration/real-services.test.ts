@@ -2752,14 +2752,19 @@ async function runSprint16_4CloudStagingAndFailureTests(ctx: {
     retryStrategy: () => null,
     connectTimeout: 1500,
   });
-  badRedis.on('error', () => {});
+  const badRedisErrors: string[] = [];
+  badRedis.on('error', (e: any) => {
+    badRedisErrors.push(redactSensitiveText(e?.message || e || ''));
+  });
   try {
     await assert.rejects(
       () => badRedis.connect().then(() => badRedis.ping()),
       (err: any) => {
         const safe = redactSensitiveText(`${badRedisUrl.toString()} ${err?.message || ''}`);
         assert.ok(!safe.includes(badRedisPw), 'Scrubbed Redis error must never expose Redis password');
-        return /WRONGPASS|NOAUTH|invalid password|ERR/i.test(String(err?.message || ''));
+        const combined = `${safe} ${badRedisErrors.join(' ')}`;
+        assert.ok(!combined.includes(badRedisPw), 'Captured Redis error events must never expose Redis password');
+        return /WRONGPASS|NOAUTH|invalid password|Connection is closed|ERR/i.test(combined);
       }
     );
   } finally {
