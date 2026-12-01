@@ -1,5 +1,5 @@
 import { Request, Response, NextFunction } from 'express';
-import { env } from '../config/env.js';
+import { env, redactSensitiveText } from '../config/env.js';
 import { sanitizeUrlForLog } from './requestLogger.js';
 
 export interface AppError extends Error {
@@ -12,7 +12,7 @@ export function safeErrorMessage(err: any, fallback: string): string {
   if (env.NODE_ENV === 'production') {
     return fallback;
   }
-  return err?.message || fallback;
+  return redactSensitiveText(err?.message || fallback);
 }
 
 export function notFoundHandler(req: Request, res: Response): void {
@@ -38,13 +38,14 @@ export function errorHandler(
   const statusCode = err.statusCode || 500;
   const code = err.code || (statusCode === 500 ? 'INTERNAL_SERVER_ERROR' : 'BAD_REQUEST');
   const requestId = req.requestId || 'req_unknown';
+  const safeErrMsg = redactSensitiveText(err?.message || 'Internal server error');
 
   const message = statusCode >= 500 && env.NODE_ENV === 'production'
     ? 'An unexpected error occurred. Please try again later.'
-    : err.message || 'Internal server error';
+    : safeErrMsg;
 
   if (statusCode >= 500) {
-    console.error(`[Server Error] [${requestId}]`, env.NODE_ENV === 'production' ? err.message : (err.stack || err));
+    console.error(`[Server Error] [${requestId}]`, env.NODE_ENV === 'production' ? safeErrMsg : redactSensitiveText(err.stack || safeErrMsg));
   }
 
   res.status(statusCode).json({
@@ -54,7 +55,7 @@ export function errorHandler(
       message,
       requestId,
       ...(env.NODE_ENV !== 'production' && err.details ? { details: err.details } : {}),
-      ...(env.NODE_ENV === 'development' ? { stack: err.stack } : {}),
+      ...(env.NODE_ENV === 'development' ? { stack: redactSensitiveText(err.stack || '') } : {}),
     },
   });
 }

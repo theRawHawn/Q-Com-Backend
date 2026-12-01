@@ -1,8 +1,32 @@
 import pg from 'pg';
-import { env } from '../config/env.js';
+import { env, redactSensitiveText } from '../config/env.js';
 import { metricsService } from '../modules/observability/metricsService.js';
 
 const { Pool } = pg;
+
+function isLocalDatabaseHost(connectionString: string): boolean {
+  try {
+    const parsed = new URL(connectionString);
+    const host = parsed.hostname.toLowerCase();
+    return host === 'localhost' || host === '127.0.0.1' || host === '::1' || host === '[::1]';
+  } catch {
+    return connectionString.includes('localhost') || connectionString.includes('127.0.0.1') || connectionString.includes('[::1]');
+  }
+}
+
+export function resolveDatabaseSslConfig(connectionString: string, sslModeOverride?: string) {
+  const sslMode = sslModeOverride || env.DATABASE_SSL_MODE || 'verify-full';
+  if (sslMode === 'disable' || isLocalDatabaseHost(connectionString)) {
+    return undefined;
+  }
+  if (env.NODE_ENV === 'production' || sslMode === 'require' || sslMode === 'verify-ca' || sslMode === 'verify-full') {
+    return {
+      rejectUnauthorized: env.DATABASE_SSL_REJECT_UNAUTHORIZED,
+      ca: env.DATABASE_CA_CERT || undefined,
+    };
+  }
+  return undefined;
+}
 
 let pool: pg.Pool | null = null;
 let reportingPool: pg.Pool | null = null;
@@ -29,16 +53,11 @@ export function getPool(): pg.Pool {
       connectionTimeoutMillis: env.DATABASE_CONNECTION_TIMEOUT_MS,
       statement_timeout: env.DATABASE_STATEMENT_TIMEOUT_MS,
       query_timeout: env.DATABASE_QUERY_TIMEOUT_MS,
-      ssl: env.NODE_ENV === 'production' && !connectionString.includes('localhost') && !connectionString.includes('127.0.0.1')
-        ? {
-            rejectUnauthorized: env.DATABASE_SSL_REJECT_UNAUTHORIZED,
-            ca: env.DATABASE_CA_CERT || undefined,
-          }
-        : undefined,
+      ssl: resolveDatabaseSslConfig(connectionString),
     });
 
     pool.on('error', (err) => {
-      console.error('[Database Pool Error] Unexpected idle client error:', err.message);
+      console.error('[Database Pool Error] Unexpected idle client error:', redactSensitiveText(err.message));
     });
   }
   return pool;
@@ -64,15 +83,10 @@ export function getReportingPool(): pg.Pool {
       connectionTimeoutMillis: env.DATABASE_CONNECTION_TIMEOUT_MS,
       statement_timeout: env.DATABASE_STATEMENT_TIMEOUT_MS,
       query_timeout: env.DATABASE_QUERY_TIMEOUT_MS,
-      ssl: env.NODE_ENV === 'production' && !reportingUrl.includes('localhost') && !reportingUrl.includes('127.0.0.1')
-        ? {
-            rejectUnauthorized: env.DATABASE_SSL_REJECT_UNAUTHORIZED,
-            ca: env.DATABASE_CA_CERT || undefined,
-          }
-        : undefined,
+      ssl: resolveDatabaseSslConfig(reportingUrl),
     });
     reportingPool.on('error', (err) => {
-      console.error('[Reporting Pool Error] Unexpected idle client error:', err.message);
+      console.error('[Reporting Pool Error] Unexpected idle client error:', redactSensitiveText(err.message));
     });
   }
   return reportingPool;
@@ -90,15 +104,10 @@ export function createMigrationPool(): pg.Pool {
       max: 2,
       idleTimeoutMillis: env.DATABASE_IDLE_TIMEOUT_MS,
       connectionTimeoutMillis: env.DATABASE_CONNECTION_TIMEOUT_MS,
-      ssl: env.NODE_ENV === 'production' && !migrationUrl.includes('localhost') && !migrationUrl.includes('127.0.0.1')
-        ? {
-            rejectUnauthorized: env.DATABASE_SSL_REJECT_UNAUTHORIZED,
-            ca: env.DATABASE_CA_CERT || undefined,
-          }
-        : undefined,
+      ssl: resolveDatabaseSslConfig(migrationUrl),
     });
     migrationPool.on('error', (err) => {
-      console.error('[Migration Pool Error] Unexpected idle client error:', err.message);
+      console.error('[Migration Pool Error] Unexpected idle client error:', redactSensitiveText(err.message));
     });
   }
   return migrationPool;
@@ -154,7 +163,7 @@ export async function query<T = any>(text: string, params?: any[]): Promise<Quer
       metricsService.recordDependencyTimeout('postgres');
     }
     // Log query failure without leaking database password or credentials
-    console.error(`[Database Query Error] [${duration}ms] Error: ${err.message}. SQL snippet: "${text.slice(0, 100)}..."`);
+    console.error(`[Database Query Error] [${duration}ms] Error: ${redactSensitiveText(err.message)}. SQL snippet: "${text.slice(0, 100)}..."`);
     throw err;
   }
 }
@@ -223,11 +232,11 @@ export async function transaction<T>(
     if (err?.code === '57014' || msg.includes('timeout') || msg.includes('econnrefused')) {
       metricsService.recordDependencyTimeout('postgres');
     }
-    console.error('[Database Transaction Error]', err?.code || 'ERR', err?.message || err);
+    console.error('[Database Transaction Error]', err?.code || 'ERR', redactSensitiveText(err?.message || err));
     try {
       await client.query('ROLLBACK');
     } catch (rollbackErr: any) {
-      console.error('[Database Rollback Error] Failed to rollback transaction:', rollbackErr.message);
+      console.error('[Database Rollback Error] Failed to rollback transaction:', redactSensitiveText(rollbackErr.message));
     }
     throw err;
   } finally {

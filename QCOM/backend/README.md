@@ -20,8 +20,8 @@ QCOM is an enterprise-grade backend platform powering a 10-to-20 minute quick-co
 | [SETUP.md](./SETUP.md) | Local development setup and environment configuration |
 | [FEATURES.md](./FEATURES.md) | Feature matrix and implementation status |
 | [INTEGRATIONS.md](./INTEGRATIONS.md) | Service adapters, Redis, alert webhooks, and payment provider abstraction |
-| [TESTING.md](./TESTING.md) | Test organization (63 suites), backup/PITR drills, and PG16/Redis concurrency suites |
-| [DEBUGGING.md](./DEBUGGING.md) | Troubleshooting guides, observability probes, and incident runbooks (`runbooks/01–12`) |
+| [TESTING.md](./TESTING.md) | Test organization (64 suites), backup/PITR/load drills, and PG16/Redis concurrency suites |
+| [DEBUGGING.md](./DEBUGGING.md) | Troubleshooting guides, observability probes, and incident runbooks (`runbooks/01–13`) |
 | [AGENTS.md](./AGENTS.md) | Instructions and rules for AI coding assistants |
 | [MCP.md](./MCP.md) | Model Context Protocol implementation status (Not Implemented) |
 
@@ -65,7 +65,7 @@ npm --prefix QCOM/backend run db:seed
 npm --prefix QCOM/backend run dev
 ```
 
-### 5. Running the Complete Automated Test Suite (63 Suites)
+### 5. Running the Complete Automated Test Suite (64 Suites)
 ```bash
 npm --prefix QCOM/backend test
 ```

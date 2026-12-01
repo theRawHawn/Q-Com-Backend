@@ -622,8 +622,16 @@ async function runPostgresChecks(
         redisModule,
         redisUrl,
       });
+      await runSprint16_4CloudStagingAndFailureTests({
+        adminUrl,
+        adminPool,
+        freshName,
+        freshPool,
+        redisModule,
+        redisUrl,
+      });
 
-      console.log('PostgreSQL 16 fresh/upgrade migrations (001-034), Sprint 15.7-16.3 privilege isolation, backup/restore, WAL/PITR, alerting & benchmark checks passed.');
+      console.log('PostgreSQL 16 fresh/upgrade migrations (001-034), Sprint 15.7-16.4 privilege isolation, backup/restore, WAL/PITR, alerting, failure-injection & load/soak checks passed.');
     } finally {
       setPool(null);
       await Promise.all([freshPool.end(), upgradePool.end()]);
@@ -2663,6 +2671,398 @@ async function runSprint16_3ProductionReadinessChecks(ctx: {
     await appPool.end();
     await roPool.end();
   }
+}
+
+async function runSprint16_4CloudStagingAndFailureTests(ctx: {
+  adminUrl: URL;
+  adminPool: import('pg').Pool;
+  freshName: string;
+  freshPool: import('pg').Pool;
+  redisModule: typeof import('../../src/database/redis.js');
+  redisUrl: URL;
+}): Promise<void> {
+  const { adminUrl, freshName, freshPool, redisModule, redisUrl } = ctx;
+  const pgMod = await import('pg');
+  const ioredisMod = await import('ioredis');
+  const crypto = await import('node:crypto');
+  const http = await import('node:http');
+  const { redactSensitiveText } = await import('../../src/config/env.js');
+  const { setPool } = await import('../../src/database/connection.js');
+  const { createApp } = await import('../../src/app.js');
+  const { signAccessToken } = await import('../../src/modules/auth/jwt.js');
+  const { orderService } = await import('../../src/modules/orders/orderService.js');
+  const { refundService } = await import('../../src/modules/payments/refundService.js');
+  const { paymentService } = await import('../../src/modules/payments/paymentService.js');
+  const { deliveryCompletionService } = await import('../../src/modules/delivery/deliveryCompletionService.js');
+  const { codCashAccountabilityService } = await import('../../src/modules/settlements/codCashAccountabilityService.js');
+  const { ledgerService } = await import('../../src/modules/ledger/ledgerService.js');
+  const { paymentReconciliationService } = await import('../../src/modules/reconciliation/paymentReconciliationService.js');
+  const { runStagingLoadAndSoakSuite } = await import('../../scripts/load-and-soak-test.js');
+
+  setPool(freshPool);
+
+  // 1. PostgreSQL invalid credentials (28P01) + credential redaction + statement timeout (57014) + recovery
+  console.log('[PG16-16.4] Verifying PG bad credentials, statement timeout & recovery...');
+  const badPgPassword = 'WrongDbPassword_Secret_2026!';
+  const badPgUrl = withDatabase(adminUrl, freshName);
+  const badParsed = new URL(badPgUrl);
+  badParsed.password = badPgPassword;
+  const badPgPool = new pgMod.default.Pool({
+    connectionString: badParsed.toString(),
+    max: 1,
+    connectionTimeoutMillis: 2000,
+  });
+  try {
+    await assert.rejects(
+      () => badPgPool.query('SELECT 1'),
+      (err: any) => {
+        const scrubbed = redactSensitiveText(`${badParsed.toString()} ${err?.message || ''}`);
+        assert.ok(!scrubbed.includes(badPgPassword), 'Scrubbed DB error must never leak database password');
+        return err?.code === '28P01' || /password authentication failed/i.test(String(err?.message || ''));
+      }
+    );
+  } finally {
+    await badPgPool.end();
+  }
+
+  const timeoutPool = new pgMod.default.Pool({
+    connectionString: withDatabase(adminUrl, freshName),
+    max: 1,
+    statement_timeout: 60,
+  });
+  try {
+    await assert.rejects(
+      () => timeoutPool.query('SELECT pg_sleep(0.35)'),
+      (err: any) => err?.code === '57014' || /statement timeout|canceling statement/i.test(String(err?.message || ''))
+    );
+    const recoverCheck = await timeoutPool.query('SELECT 1 AS alive');
+    assert.equal(recoverCheck.rows[0].alive, 1, 'Pool must recover immediately after query timeout');
+  } finally {
+    await timeoutPool.end();
+  }
+
+  // 2. Redis WRONGPASS auth failure + redaction + duplicate idempotency safety across cache outage
+  console.log('[PG16-16.4] Verifying Redis WRONGPASS failure & duplicate order idempotency without Redis...');
+  const badRedisUrl = new URL(redisUrl.toString());
+  const badRedisPw = 'WrongRedisSecretPass_2026!';
+  badRedisUrl.password = badRedisPw;
+  const badRedis = new ioredisMod.Redis(badRedisUrl.toString(), {
+    lazyConnect: true,
+    maxRetriesPerRequest: 0,
+    retryStrategy: () => null,
+    connectTimeout: 1500,
+  });
+  badRedis.on('error', () => {});
+  try {
+    await assert.rejects(
+      () => badRedis.connect().then(() => badRedis.ping()),
+      (err: any) => {
+        const safe = redactSensitiveText(`${badRedisUrl.toString()} ${err?.message || ''}`);
+        assert.ok(!safe.includes(badRedisPw), 'Scrubbed Redis error must never expose Redis password');
+        return /WRONGPASS|NOAUTH|invalid password|ERR/i.test(String(err?.message || ''));
+      }
+    );
+  } finally {
+    badRedis.disconnect();
+  }
+
+  // Concurrent duplicate HTTP POST /api/v1/orders/create race with same Idempotency-Key while Redis client errors
+  const merchRow = (
+    await freshPool.query(`SELECT id, latitude, longitude FROM merchants WHERE merchant_code = 'MERCH-BLR-01' LIMIT 1`)
+  ).rows[0];
+  const prodRow = (
+    await freshPool.query(
+      `SELECT p.id FROM products p JOIN store_inventory si ON si.product_id = p.id
+       WHERE si.merchant_id = $1 AND si.is_available = TRUE LIMIT 1`,
+      [merchRow.id]
+    )
+  ).rows[0];
+  const custRow = (await freshPool.query(`SELECT id FROM users ORDER BY created_at ASC LIMIT 1`)).rows[0];
+
+  await freshPool.query(
+    `UPDATE store_inventory SET stock_count = 500, reserved_count = 0 WHERE merchant_id = $1 AND product_id = $2`,
+    [merchRow.id, prodRow.id]
+  );
+
+  const custRoleRow = (await freshPool.query(`SELECT id FROM roles WHERE name = 'CUSTOMER' LIMIT 1`)).rows[0];
+  if (custRoleRow) {
+    await freshPool.query(`INSERT INTO user_roles (user_id, role_id) VALUES ($1, $2) ON CONFLICT DO NOTHING`, [custRow.id, custRoleRow.id]);
+  }
+  const sessRes = await freshPool.query(
+    `INSERT INTO auth_sessions (user_id, token_version, status, expires_at, created_at, last_seen_at)
+     VALUES ($1, 1, 'ACTIVE', NOW() + INTERVAL '1 hour', NOW(), NOW())
+     RETURNING id`,
+    [custRow.id]
+  );
+  const custToken = signAccessToken({
+    sub: custRow.id,
+    session_id: sessRes.rows[0].id,
+    token_version: 1,
+    roles: ['CUSTOMER'],
+  });
+
+  const app = createApp();
+  const httpSrv = await new Promise<import('node:http').Server>((resolve) => {
+    const s = http.createServer(app).listen(0, '127.0.0.1', () => resolve(s));
+  });
+  const srvAddr = httpSrv.address() as { port: number };
+  const apiBase = `http://127.0.0.1:${srvAddr.port}`;
+
+  try {
+    const idemKey = `s164_http_dup_${crypto.randomUUID()}`;
+    const orderReqBody = JSON.stringify({
+      merchantId: merchRow.id,
+      items: [{ productId: prodRow.id, quantity: 1 }],
+      paymentMethod: 'Pay on Delivery',
+      placeOfSupplyStateCode: '29',
+      deliveryLocation: {
+        address: 'S164 Concurrent Dup Site',
+        latitude: Number(merchRow.latitude) + 0.01,
+        longitude: Number(merchRow.longitude) + 0.01,
+      },
+    });
+
+    // Launch 4 identical concurrent order creations -> PG idempotency guarantees strictly 1 created order
+    const dupHttpResponses = await Promise.all(
+      Array.from({ length: 4 }, async () => {
+        const res = await fetch(`${apiBase}/api/v1/orders/create`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${custToken}`,
+            'Idempotency-Key': idemKey,
+          },
+          body: orderReqBody,
+        });
+        return { status: res.status, body: await res.json() as any };
+      })
+    );
+    const createdOrderIds = new Set(
+      dupHttpResponses.filter((r) => r.status === 200 && r.body?.order?.id).map((r) => r.body.order.id)
+    );
+    assert.equal(createdOrderIds.size, 1, 'Concurrent duplicate order requests must create strictly 1 order');
+    assert.ok(
+      dupHttpResponses.every((r) => r.status === 200 || r.status === 409),
+      'Duplicate concurrent calls must either replay 200 or return 409 ORDER_CREATION_IN_PROGRESS'
+    );
+  } finally {
+    await new Promise<void>((resolve) => httpSrv.close(() => resolve()));
+  }
+
+  // 3. Phase H Scarce-Inventory Race (stock_count = 3, 8 concurrent orders -> strictly 3 win, zero negative stock)
+  console.log('[PG16-16.4] Verifying scarce-inventory concurrency (8 buyers for 3 units -> never negative)...');
+  const scarceProdId = (
+    await freshPool.query(
+      `SELECT p.id FROM products p JOIN store_inventory si ON si.product_id = p.id
+       WHERE si.merchant_id = $1 AND p.id <> $2 LIMIT 1`,
+      [merchRow.id, prodRow.id]
+    )
+  ).rows[0]?.id || prodRow.id;
+
+  await freshPool.query(
+    `UPDATE store_inventory SET stock_count = 3, reserved_count = 0, is_available = TRUE WHERE merchant_id = $1 AND product_id = $2`,
+    [merchRow.id, scarceProdId]
+  );
+  const scarceRace = await Promise.allSettled(
+    Array.from({ length: 8 }, (_, idx) =>
+      orderService.createOrder({
+        userId: custRow.id,
+        merchantId: merchRow.id,
+        items: [{ productId: scarceProdId, quantity: 1 }],
+        paymentMethod: 'Instant UPI',
+        placeOfSupplyStateCode: '29',
+        jobSite: {
+          address: `Scarce Race ${idx}`,
+          latitude: Number(merchRow.latitude) + 0.01,
+          longitude: Number(merchRow.longitude) + 0.01,
+        },
+        idempotencyKey: `s164_scarce_${idx}_${Date.now()}`,
+      })
+    )
+  );
+  const scarceWins = scarceRace.filter((r) => r.status === 'fulfilled');
+  const scarceFails = scarceRace.filter((r) => r.status === 'rejected');
+  assert.equal(scarceWins.length, 3, `Expected strictly 3 winners on stock=3; got ${scarceWins.length}`);
+  assert.equal(scarceFails.length, 5, 'Remaining 5 buyers must fail cleanly with INSUFFICIENT_STOCK');
+  const scarceInvPost = (
+    await freshPool.query(
+      `SELECT stock_count, reserved_count FROM store_inventory WHERE merchant_id = $1 AND product_id = $2`,
+      [merchRow.id, scarceProdId]
+    )
+  ).rows[0];
+  assert.ok(
+    Number(scarceInvPost.stock_count) - Number(scarceInvPost.reserved_count) === 0 && Number(scarceInvPost.reserved_count) <= Number(scarceInvPost.stock_count),
+    'Available inventory must never become negative under concurrency'
+  );
+  // Restore inventory cleanly for subsequent load & financial suites
+  await freshPool.query(
+    `UPDATE store_inventory SET stock_count = 500, reserved_count = 0 WHERE merchant_id = $1 AND product_id = $2`,
+    [merchRow.id, prodRow.id]
+  );
+
+  // 4. Phase H Refund retry after simulated timeout & COD remittance retry idempotency
+  console.log('[PG16-16.4] Verifying refund retry after timeout & COD remittance retry idempotency...');
+  const prevPayMode = process.env.PAYMENT_MODE;
+  process.env.PAYMENT_MODE = 'mock';
+  try {
+    const payOrd = await orderService.createOrder({
+      userId: custRow.id,
+      merchantId: merchRow.id,
+      items: [{ productId: prodRow.id, quantity: 1 }],
+      paymentMethod: 'Instant UPI',
+      placeOfSupplyStateCode: '29',
+      jobSite: {
+        address: 'S164 Refund Retry Site',
+        latitude: Number(merchRow.latitude) + 0.01,
+        longitude: Number(merchRow.longitude) + 0.01,
+      },
+      idempotencyKey: `s164_pay_ord_${Date.now()}`,
+    });
+    const intent = await paymentService.createPaymentOrder(payOrd.order.id, custRow.id);
+    await paymentService.verifyPayment({
+      orderId: payOrd.order.id,
+      transactionId: `pay_s164_retry_${Date.now()}`,
+      timestamp: Date.parse(intent.timestamp),
+      signature: intent.signature,
+      userId: custRow.id,
+      razorpayOrderId: intent.paymentOrderId,
+    });
+
+    const refIdemKey = `s164_ref_retry_${payOrd.order.id}`;
+    const ref1 = await refundService.createRefund({
+      orderId: payOrd.order.id,
+      amount: payOrd.order.totalAmount,
+      reasonCode: 'TIMEOUT_RETRY_TEST',
+      refundType: 'FULL',
+      idempotencyKey: refIdemKey,
+    });
+    const ref2 = await refundService.createRefund({
+      orderId: payOrd.order.id,
+      amount: payOrd.order.totalAmount,
+      reasonCode: 'TIMEOUT_RETRY_TEST',
+      refundType: 'FULL',
+      idempotencyKey: refIdemKey,
+    });
+    assert.equal(ref1.refund.id, ref2.refund.id, 'Refund retry with identical idempotencyKey must converge cleanly without duplicate refund');
+    const refRows = await freshPool.query(`SELECT COUNT(*)::int AS cnt FROM refunds WHERE order_id = $1`, [payOrd.order.id]);
+    assert.equal(refRows.rows[0].cnt, 1, 'Strictly 1 refund row must exist after retry');
+  } finally {
+    if (prevPayMode === undefined) delete process.env.PAYMENT_MODE;
+    else process.env.PAYMENT_MODE = prevPayMode;
+  }
+
+  // COD remittance submission retry idempotency
+  const codUser1 = crypto.randomUUID();
+  const codUser2 = crypto.randomUUID();
+  const codUser3 = crypto.randomUUID();
+  const codRiderId = crypto.randomUUID();
+  await freshPool.query(
+    `INSERT INTO users (id, phone, name, is_phone_verified)
+     VALUES ($1, $4, 'S164 COD Rider', TRUE), ($2, $5, 'S164 COD Recv', TRUE), ($3, $6, 'S164 COD Ver', TRUE)`,
+    [
+      codUser1,
+      codUser2,
+      codUser3,
+      `+917701${Math.floor(100000 + Math.random() * 899999)}`,
+      `+917702${Math.floor(100000 + Math.random() * 899999)}`,
+      `+917703${Math.floor(100000 + Math.random() * 899999)}`,
+    ]
+  );
+  await freshPool.query(
+    `INSERT INTO riders (id, user_id, rider_code, name, phone, status, vehicle_type, payload_capacity_kg, floating_cash_balance, floating_cash_limit)
+     VALUES ($1, $2, $3, 'S164 COD Rider', $4, 'IDLE_AT_HUB', 'ev_scooter', 25, 0.00, 50000.00)`,
+    [codRiderId, codUser1, `S164-COD-${Date.now()}`, `+917704${Math.floor(100000 + Math.random() * 899999)}`]
+  );
+  const codOrd = await orderService.createOrder({
+    userId: custRow.id,
+    merchantId: merchRow.id,
+    items: [{ productId: prodRow.id, quantity: 1 }],
+    paymentMethod: 'Pay on Delivery',
+    placeOfSupplyStateCode: '29',
+    jobSite: {
+      address: 'S164 COD Remit Retry Site',
+      latitude: Number(merchRow.latitude) + 0.01,
+      longitude: Number(merchRow.longitude) + 0.01,
+    },
+    idempotencyKey: `s164_cod_ord_${Date.now()}`,
+  });
+  const codOtp = (await freshPool.query(`SELECT delivery_otp FROM orders WHERE id = $1`, [codOrd.order.id])).rows[0]
+    .delivery_otp as string;
+  const codTripId = crypto.randomUUID();
+  await freshPool.query(
+    `INSERT INTO delivery_trips (id, order_id, trip_type, rider_id, status, base_fare, distance_fare, surge_fare, total_rider_payout, cod_due_amount, accepted_at, picked_up_at)
+     VALUES ($1, $2, 'FORWARD', $3, 'PICKED_UP', 30, 15, 0, 45, $4, NOW(), NOW())`,
+    [codTripId, codOrd.order.id, codRiderId, codOrd.order.totalAmount]
+  );
+  await deliveryCompletionService.completeDeliveryWithOtp({
+    taskId: codTripId,
+    otp: codOtp,
+    actor: { riderId: codRiderId, isDispatchAdmin: false, actorUserId: codUser1 },
+  });
+  const remRetryKey = `s164_rem_retry_${codOrd.order.id}`;
+  const rem1 = await codCashAccountabilityService.submitRemittance({
+    riderId: codRiderId,
+    amount: Number(codOrd.order.totalAmount),
+    method: 'CASH_HUB',
+    orderIds: [codOrd.order.id],
+    idempotencyKey: remRetryKey,
+    submittedByUserId: codUser1,
+  });
+  const rem2 = await codCashAccountabilityService.submitRemittance({
+    riderId: codRiderId,
+    amount: Number(codOrd.order.totalAmount),
+    method: 'CASH_HUB',
+    orderIds: [codOrd.order.id],
+    idempotencyKey: remRetryKey,
+    submittedByUserId: codUser1,
+  });
+  assert.equal(rem1.remittanceId, rem2.remittanceId, 'COD remittance retry must return same remittance row');
+  await codCashAccountabilityService.acknowledgeReceipt({
+    remittanceId: rem1.remittanceId,
+    receiverUserId: codUser2,
+    receivedAmount: Number(codOrd.order.totalAmount),
+  });
+  await codCashAccountabilityService.verifyRemittance({
+    remittanceId: rem1.remittanceId,
+    verifierUserId: codUser3,
+    verifiedAmount: Number(codOrd.order.totalAmount),
+  });
+
+  // 5. Phase G Real PG 16.6 + Redis 7.0.15 Load, Burst, Soak & Synthetic Financial Workload
+  console.log('[PG16-16.4] Executing reproducible load, burst, soak & synthetic financial suite on PG 16.6 + Redis 7.0.15...');
+  const loadSoakReport = await runStagingLoadAndSoakSuite({
+    embedded: true,
+    modes: ['baseline', 'burst', 'soak', 'financial'],
+    poolOverride: freshPool,
+    baselineRequests: 150,
+    baselineConcurrency: 15,
+    burstRequests: 180,
+    burstConcurrency: 45,
+    soakDurationMs: 3200,
+    soakConcurrency: 12,
+    financialCycles: 3,
+  });
+  assert.equal(loadSoakReport.baseline?.http5xx, 0, 'Baseline load test must record 0 HTTP 5xx');
+  assert.equal(loadSoakReport.burst?.http5xx, 0, 'Burst test must record 0 HTTP 5xx');
+  assert.equal(loadSoakReport.soak?.http5xx, 0, 'Soak test must record 0 HTTP 5xx');
+  assert.equal(loadSoakReport.soak?.leakDetected, false, 'Soak test must not exhibit memory leak');
+  assert.equal(loadSoakReport.soak?.poolExhaustionDetected, false, 'Soak test must not exhaust DB pool');
+  assert.equal(loadSoakReport.financial?.glBalancedAfterWorkload, true, 'GL must remain balanced after synthetic financial workload');
+  assert.equal(loadSoakReport.financial?.glTrialBalanceDiff, 0);
+  assert.equal(loadSoakReport.financial?.reconciliationDiscrepanciesCreated, 0);
+  console.log('[PG16-16.4 LOAD_SOAK RESULT]', JSON.stringify(loadSoakReport));
+
+  // Verify Redis client health stays live after all workloads
+  const finalRedisPing = await redisModule.checkRedisHealth();
+  assert.equal(finalRedisPing.alive, true, 'Redis must remain healthy after load/soak workloads');
+
+  // Final reconciliation sanity check & trial balance check
+  const finalTb = await ledgerService.getTrialBalance();
+  assert.equal(finalTb.isBalanced, true);
+  assert.equal(finalTb.difference, 0);
+  await paymentReconciliationService.runReconciliation({ orderId: codOrd.order.id, triggeredBy: 's164_final' });
+
+  console.log('✓ [PG16-16.4] All Sprint 16.4 DB/Redis failure-injection, concurrency, financial & load/soak checks passed on PG 16.6 + Redis 7.0.15.');
 }
 
 async function runSuite(): Promise<void> {

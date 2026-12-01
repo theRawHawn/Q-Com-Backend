@@ -23,14 +23,16 @@
 3. Configure variables in `.env` (see `.env.example` for full list):
    - `PORT=4000`
    - `NODE_ENV=development`
+   - `DEPLOYMENT_STAGE` (Optional: `development` | `test` | `ci` | `staging` | `production`; prevents staging/prod cross-resource mixups)
    - `DATABASE_URL=postgresql://qcom_user:qcom_password@127.0.0.1:5432/qcom_db` (Production: use `qcom_app_runtime` `NOSUPERUSER` role)
    - `DATABASE_MIGRATION_URL` (Production: separate `qcom_migrator` owner credential; never equals `DATABASE_URL` in production)
    - `DATABASE_REPORTING_URL` (Optional/Production: `qcom_readonly` role for reconciliation/analytics reads)
-   - `REDIS_URL=redis://127.0.0.1:6379`
+   - `DATABASE_SSL_MODE` (`verify-full` default; `DATABASE_CA_CERT` optional PEM CA)
+   - `REDIS_URL=redis://127.0.0.1:6379` (Production/cloud staging: `rediss://` with `REDIS_TLS_REJECT_UNAUTHORIZED=true` and optional `REDIS_CA_CERT`)
    - `JWT_ACCESS_SECRET=<high-entropy-secret-minimum-32-chars>`
    - `JWT_REFRESH_SECRET=<high-entropy-secret-minimum-32-chars>`
    - `JWT_ACCESS_SECRET_PREVIOUS` / `JWT_REFRESH_SECRET_PREVIOUS` (Optional during zero-downtime key rotation window)
-   - `PAYMENT_MODE=mock` (Never use live payment credentials in development; production pre-PSP uses `none`)
+   - `PAYMENT_MODE=mock` (Never use live payment credentials in development; production pre-PSP uses `none`, optionally paired with `COD_ONLY_MODE=true`)
    - `TELEPHONY_MODE=mock`
    - `ALERT_WEBHOOK_URL` / `ALERT_WEBHOOK_SECRET` / `ALERT_WEBHOOK_TIMEOUT_MS` / `ALERT_WEBHOOK_MAX_RETRIES` / `ALERT_COOLDOWN_SECONDS` (Optional; when `ALERT_WEBHOOK_URL` is unset, external alert delivery reports `UNCONFIGURED`)
 
@@ -98,10 +100,11 @@ If the active Redis server does not report exact `redis_version:7.0.15`, `verify
   npm --prefix QCOM/backend run dev
   ```
 
-- **Production Build & Execution:**
+- **Production Container Build & Load/Soak Verification:**
   ```bash
-  npm --prefix QCOM/backend run build
-  npm --prefix QCOM/backend start
+  npm --prefix QCOM/backend run build:dist
+  npm --prefix QCOM/backend run start:prod
+  npm --prefix QCOM/backend run load:staging -- --mode=all
   ```
 
 - **Staging Orchestration via Docker Compose (uses `redis:7.0.15-alpine`):**

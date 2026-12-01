@@ -1,0 +1,18 @@
+{
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "noEmit": false,
+    "rootDir": ".",
+    "outDir": "dist",
+    "declaration": false,
+    "sourceMap": false
+  },
+  "include": [
+    "src/**/*",
+    "scripts/migrate.ts",
+    "scripts/provision-db-roles.ts",
+    "scripts/verify-redis-version.ts",
+    "scripts/capacity-benchmark.ts",
+    "scripts/load-and-soak-test.ts"
+  ]
+}

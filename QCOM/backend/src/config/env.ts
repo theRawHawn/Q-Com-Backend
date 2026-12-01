@@ -32,6 +32,7 @@ const optionalBoundedUrl = z.preprocess(
 
 export const envSchema = z.object({
   NODE_ENV: z.enum(['development', 'production', 'test']).default('development'),
+  DEPLOYMENT_STAGE: z.enum(['development', 'test', 'ci', 'staging', 'production']).optional(),
   PORT: z.coerce.number().default(4000),
   LOG_LEVEL: z.enum(['debug', 'info', 'warn', 'error']).default('info'),
 
@@ -45,6 +46,7 @@ export const envSchema = z.object({
   DATABASE_CONNECTION_TIMEOUT_MS: z.coerce.number().min(500).max(60000).default(5000),
   DATABASE_STATEMENT_TIMEOUT_MS: z.coerce.number().min(500).max(120000).default(10000),
   DATABASE_QUERY_TIMEOUT_MS: z.coerce.number().min(500).max(120000).default(10000),
+  DATABASE_SSL_MODE: z.enum(['disable', 'require', 'verify-ca', 'verify-full']).default('verify-full'),
   DATABASE_SSL_REJECT_UNAUTHORIZED: parseStrictBooleanEnv(true),
   DATABASE_CA_CERT: z.string().max(16384).optional(),
 
@@ -54,6 +56,8 @@ export const envSchema = z.object({
 
   // Redis ephemeral settings
   REDIS_URL: z.string().max(1024).default('redis://localhost:6379'),
+  REDIS_TLS_REJECT_UNAUTHORIZED: parseStrictBooleanEnv(true),
+  REDIS_CA_CERT: z.string().max(16384).optional(),
 
   // Provider-neutral external alert sink settings (optional; never fabricated)
   ALERT_WEBHOOK_URL: optionalBoundedUrl,
@@ -61,6 +65,7 @@ export const envSchema = z.object({
   ALERT_WEBHOOK_TIMEOUT_MS: z.coerce.number().int().min(500).max(15000).optional(),
   ALERT_WEBHOOK_MAX_RETRIES: z.coerce.number().int().min(0).max(5).optional(),
   ALERT_COOLDOWN_SECONDS: z.coerce.number().int().min(10).max(3600).optional(),
+  COD_ONLY_MODE: parseStrictBooleanEnv(false),
 
   // Pluggable modes
   PAYMENT_MODE: z.enum(['none', 'mock', 'razorpay_test', 'production']).default('mock'),
@@ -155,7 +160,7 @@ const PLACEHOLDER_DB_PASSWORDS = new Set([
   'qcom_readonly_pw_change_me',
 ]);
 
-function validateProductionConnectionString(label: string, connStr?: string): void {
+function validateProductionConnectionString(label: string, connStr?: string, sslMode?: string): void {
   if (!connStr) return;
   let parsed: URL;
   try {
@@ -164,23 +169,76 @@ function validateProductionConnectionString(label: string, connStr?: string): vo
     throw new Error(`[Security Exception] Production ${label} must be a valid PostgreSQL connection URI.`);
   }
   const host = parsed.hostname.toLowerCase();
-  const isLocal = host === 'localhost' || host === '127.0.0.1' || host === '::1';
+  const isLocal = host === 'localhost' || host === '127.0.0.1' || host === '::1' || host === '[::1]';
   const password = decodeURIComponent(parsed.password || '');
   if (!isLocal && (!password || password.length < 12 || PLACEHOLDER_DB_PASSWORDS.has(password) || password.includes('change_me'))) {
     throw new Error(`[Security Exception] Production ${label} requires a non-template, strong credential (minimum 12 characters).`);
+  }
+  if (!isLocal && sslMode === 'disable') {
+    throw new Error(`[Security Exception] Production ${label} cannot use DATABASE_SSL_MODE=disable for remote hosts.`);
+  }
+}
+
+function assertStageResourceIsolation(stage: string, label: string, rawUrl?: string): void {
+  if (!rawUrl) return;
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    return;
+  }
+  const target = `${parsed.hostname} ${parsed.pathname} ${parsed.username}`.toLowerCase();
+  const looksProd = /(?:^|[._\-/])(prod|production)(?:$|[._\-/])/.test(target);
+  const looksStaging = /(?:^|[._\-/])(staging|stg)(?:$|[._\-/])/.test(target);
+
+  if (stage === 'staging' && looksProd) {
+    throw new Error(`[Security Exception] Cross-environment isolation violation: DEPLOYMENT_STAGE=staging cannot connect ${label} to a production-labeled resource.`);
+  }
+  if (stage === 'production' && looksStaging) {
+    throw new Error(`[Security Exception] Cross-environment isolation violation: DEPLOYMENT_STAGE=production cannot connect ${label} to a staging-labeled resource.`);
   }
 }
 
 export type SecurityValidationConfig = Omit<
   EnvConfig,
-  'ALERT_WEBHOOK_TIMEOUT_MS' | 'ALERT_WEBHOOK_MAX_RETRIES' | 'ALERT_COOLDOWN_SECONDS'
+  | 'ALERT_WEBHOOK_TIMEOUT_MS'
+  | 'ALERT_WEBHOOK_MAX_RETRIES'
+  | 'ALERT_COOLDOWN_SECONDS'
+  | 'DATABASE_SSL_MODE'
+  | 'REDIS_TLS_REJECT_UNAUTHORIZED'
+  | 'COD_ONLY_MODE'
 > &
-  Partial<Pick<EnvConfig, 'ALERT_WEBHOOK_TIMEOUT_MS' | 'ALERT_WEBHOOK_MAX_RETRIES' | 'ALERT_COOLDOWN_SECONDS'>>;
+  Partial<
+    Pick<
+      EnvConfig,
+      | 'ALERT_WEBHOOK_TIMEOUT_MS'
+      | 'ALERT_WEBHOOK_MAX_RETRIES'
+      | 'ALERT_COOLDOWN_SECONDS'
+      | 'DATABASE_SSL_MODE'
+      | 'REDIS_TLS_REJECT_UNAUTHORIZED'
+      | 'COD_ONLY_MODE'
+    >
+  >;
 
 /**
- * Validates security rules and fails closed on insecure configurations in production.
+ * Validates security rules and fails closed on insecure configurations in production/staging.
  */
 export function validateProductionSecurity(config: SecurityValidationConfig): void {
+  if (config.DEPLOYMENT_STAGE) {
+    if ((config.DEPLOYMENT_STAGE === 'staging' || config.DEPLOYMENT_STAGE === 'production') && config.NODE_ENV !== 'production') {
+      throw new Error(`[Security Exception] DEPLOYMENT_STAGE=${config.DEPLOYMENT_STAGE} requires NODE_ENV=production.`);
+    }
+    if ((config.DEPLOYMENT_STAGE === 'development' || config.DEPLOYMENT_STAGE === 'test' || config.DEPLOYMENT_STAGE === 'ci') && config.NODE_ENV === 'production') {
+      throw new Error(`[Security Exception] DEPLOYMENT_STAGE=${config.DEPLOYMENT_STAGE} cannot be combined with NODE_ENV=production.`);
+    }
+    assertStageResourceIsolation(config.DEPLOYMENT_STAGE, 'DATABASE_URL', config.DATABASE_URL);
+    assertStageResourceIsolation(config.DEPLOYMENT_STAGE, 'DATABASE_POOL_URL', config.DATABASE_POOL_URL);
+    assertStageResourceIsolation(config.DEPLOYMENT_STAGE, 'DATABASE_MIGRATION_URL', config.DATABASE_MIGRATION_URL);
+    assertStageResourceIsolation(config.DEPLOYMENT_STAGE, 'DATABASE_REPORTING_URL', config.DATABASE_REPORTING_URL);
+    assertStageResourceIsolation(config.DEPLOYMENT_STAGE, 'REDIS_URL', config.REDIS_URL);
+    assertStageResourceIsolation(config.DEPLOYMENT_STAGE, 'ALERT_WEBHOOK_URL', config.ALERT_WEBHOOK_URL);
+  }
+
   if (config.NODE_ENV === 'production') {
     const defaultDevSecrets = [
       'qcom_dev_secret_key_2026',
@@ -233,10 +291,10 @@ export function validateProductionSecurity(config: SecurityValidationConfig): vo
       }
     }
 
-    validateProductionConnectionString('DATABASE_URL', config.DATABASE_URL);
-    validateProductionConnectionString('DATABASE_POOL_URL', config.DATABASE_POOL_URL);
-    validateProductionConnectionString('DATABASE_MIGRATION_URL', config.DATABASE_MIGRATION_URL);
-    validateProductionConnectionString('DATABASE_REPORTING_URL', config.DATABASE_REPORTING_URL);
+    validateProductionConnectionString('DATABASE_URL', config.DATABASE_URL, config.DATABASE_SSL_MODE);
+    validateProductionConnectionString('DATABASE_POOL_URL', config.DATABASE_POOL_URL, config.DATABASE_SSL_MODE);
+    validateProductionConnectionString('DATABASE_MIGRATION_URL', config.DATABASE_MIGRATION_URL, config.DATABASE_SSL_MODE);
+    validateProductionConnectionString('DATABASE_REPORTING_URL', config.DATABASE_REPORTING_URL, config.DATABASE_SSL_MODE);
 
     if (config.REDIS_URL) {
       let parsedRedis: URL;
@@ -246,7 +304,7 @@ export function validateProductionSecurity(config: SecurityValidationConfig): vo
         throw new Error('[Security Exception] Production REDIS_URL must be a valid Redis connection URI.');
       }
       const redisHost = parsedRedis.hostname.toLowerCase();
-      const isLocalRedis = redisHost === 'localhost' || redisHost === '127.0.0.1' || redisHost === '::1';
+      const isLocalRedis = redisHost === 'localhost' || redisHost === '127.0.0.1' || redisHost === '::1' || redisHost === '[::1]';
       if (!isLocalRedis) {
         if (parsedRedis.protocol !== 'rediss:') {
           throw new Error('[Security Exception] Production non-local REDIS_URL must use TLS (rediss://).');
@@ -255,6 +313,10 @@ export function validateProductionSecurity(config: SecurityValidationConfig): vo
           throw new Error('[Security Exception] Production non-local REDIS_URL requires authentication credentials.');
         }
       }
+    }
+
+    if (config.REDIS_TLS_REJECT_UNAUTHORIZED === false) {
+      throw new Error('[Security Exception] Redis TLS certificate validation cannot be disabled in production (REDIS_TLS_REJECT_UNAUTHORIZED must be true).');
     }
 
     if (config.TELEPHONY_MODE === 'mock') {
@@ -430,4 +492,16 @@ export function sanitizeConnectionString(connStr?: string): string {
   } catch {
     return '[REDACTED_INVALID_URL]';
   }
+}
+
+/**
+ * Redacts credentials, connection-string passwords, bearer tokens, and secret assignments
+ * from arbitrary error/log messages before emission or persistence.
+ */
+export function redactSensitiveText(input: unknown): string {
+  const raw = typeof input === 'string' ? input : input instanceof Error ? input.message : String(input ?? '');
+  return raw
+    .replace(/\b((?:postgres(?:ql)?|rediss?):\/\/[^:\s/@]+):([^@\s/]+)@/gi, '$1:[REDACTED]@')
+    .replace(/(Bearer\s+)[A-Za-z0-9._\-+/=]+/gi, '$1[REDACTED]')
+    .replace(/((?:password|passwd|secret|api_?key|token|signature|webhook_secret)\s*[:=]\s*)([^\s,;]+)/gi, '$1[REDACTED]');
 }

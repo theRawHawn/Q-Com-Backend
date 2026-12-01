@@ -1,0 +1,15 @@
+# Exclude secrets, local state, build artifacts, tests, docs, and VCS metadata
+.git
+.gitignore
+.env
+.env.*
+!.env.example
+node_modules
+dist
+backups
+coverage
+*.log
+*.md
+tests
+runbooks
+docker-compose.*.yml

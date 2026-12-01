@@ -63,11 +63,12 @@ import { runSprint16_0PricingGstCouponsPromotionsTests } from './sprint16-0-pric
 import { runSprint16_1IndependentFinancialIntegrityTests } from './sprint16-1-independent-financial-integrity.test.js';
 import { runSprint16_2ProductionSecurityAndResilienceTests } from './sprint16-2-production-security-and-resilience.test.js';
 import { runSprint16_3ProductionReadinessTests } from './sprint16-3-production-readiness-and-alerting.test.js';
+import { runSprint16_4CloudStagingDrVerificationTests } from './sprint16-4-cloud-staging-dr-verification.test.js';
 import { verifyRedisExactVersion } from '../scripts/verify-redis-version.js';
 
 async function runAllTests() {
   console.log('===========================================================');
-  console.log('  QCOM Unified Backend Engine — Automated Test Suite (Sprint 1–16.3)');
+  console.log('  QCOM Unified Backend Engine — Automated Test Suite (Sprint 1–16.4)');
   console.log('===========================================================');
   const start = Date.now();
   try {
@@ -227,6 +228,9 @@ async function runAllTests() {
 
     // Sprint 16.3 Production Infrastructure Readiness, Zod v4 Remediation & External Alerting Tests
     await runSprint16_3ProductionReadinessTests();
+
+    // Sprint 16.4 Cloud Staging, Container, TLS, Alerting & Disaster Recovery Tests
+    await runSprint16_4CloudStagingDrVerificationTests();
 
     const duration = ((Date.now() - start) / 1000).toFixed(2);
     console.log('\n===========================================================');

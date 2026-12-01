@@ -385,8 +385,11 @@ export async function runSprint14StagingValidationTests(): Promise<void> {
         DATABASE_STATEMENT_TIMEOUT_MS: 10000,
         DATABASE_QUERY_TIMEOUT_MS: 10000,
         DATABASE_SSL_REJECT_UNAUTHORIZED: false, // Insecure!
+        DATABASE_SSL_MODE: 'disable',
         REDIS_URL: 'redis://localhost:6379',
+        REDIS_TLS_REJECT_UNAUTHORIZED: true,
         PAYMENT_MODE: 'mock', // Insecure in production!
+        COD_ONLY_MODE: false,
         TELEPHONY_MODE: 'mock', // Insecure in production!
         CORS_ALLOWED_ORIGINS: '*', // Insecure in production!
         TRUST_PROXY_CIDRS: '',

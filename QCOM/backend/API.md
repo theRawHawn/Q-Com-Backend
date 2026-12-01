@@ -116,7 +116,9 @@ All `/api/admin/*` endpoints require valid JWT `Authorization: Bearer <token>`; 
 | `/v1/admin/observability/metrics` | GET | `SUPER_ADMIN`, `ADMIN`, `FINANCE_ADMIN`, `OPERATIONS` | Rolling HTTP latency/error percentiles, PG pool stats, queue/backlog depths, worker heartbeats, backup/WAL/PITR status, Redis policy matrix |
 | `/v1/admin/observability/alerts` | GET | `SUPER_ADMIN`, `ADMIN`, `FINANCE_ADMIN`, `OPERATIONS` | Evaluates 21 infrastructure/worker/financial/security/DR alert rules, persists state to `operational_alert_events`, returns `externalDelivery` (`UNCONFIGURED` or webhook dispatch result when `?dispatch=true`) & SLA `escalationPolicy` |
 | `/v1/admin/observability/alerts/history` | GET | `SUPER_ADMIN`, `ADMIN`, `FINANCE_ADMIN`, `OPERATIONS` | Queries durable alert firing/resolved history (`?status=FIRING\|RESOLVED&severity=WARNING\|CRITICAL&limit=50`) from PostgreSQL with in-memory fallback |
-| `/v1/admin/observability/readiness` | GET | `SUPER_ADMIN`, `ADMIN`, `FINANCE_ADMIN`, `OPERATIONS` | Returns consolidated production readiness posture (payment mode, DB/Redis health, worker heartbeats, backup/DR status, external alerting config, escalation policy) |
+| `/v1/admin/observability/readiness` | GET | `SUPER_ADMIN`, `ADMIN`, `FINANCE_ADMIN`, `OPERATIONS` | Returns consolidated readiness posture (`deploymentStage`, `codOnlyMode`, payment mode, DB/Redis health, worker heartbeats, backup/DR status, external alerting config, escalation policy) |
+
+> **Checkout Rollout Flag (`COD_ONLY_MODE=true`):** When enabled on `POST /api/orders/create` / `POST /api/v1/orders/create`, omitted `paymentMethod` defaults to `'Pay on Delivery'` and online payment methods fail closed with `503 ONLINE_PAYMENT_DISABLED_COD_ONLY` prior to inventory/coupon allocation.
 
 ---
 

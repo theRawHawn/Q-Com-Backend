@@ -1,10 +1,30 @@
 import { Redis } from 'ioredis';
 import { randomUUID } from 'node:crypto';
-import { env, sanitizeConnectionString } from '../config/env.js';
+import { env, sanitizeConnectionString, redactSensitiveText } from '../config/env.js';
 
 let redisClient: Redis | null = null;
 let redisSubscriberClient: Redis | null = null;
 let isRedisConnected = false;
+
+export function resolveRedisTlsConfig(redisUrl: string) {
+  try {
+    const parsed = new URL(redisUrl);
+    if (parsed.protocol === 'rediss:') {
+      return {
+        rejectUnauthorized: env.REDIS_TLS_REJECT_UNAUTHORIZED,
+        ca: env.REDIS_CA_CERT || undefined,
+      };
+    }
+  } catch {
+    if (redisUrl.startsWith('rediss://')) {
+      return {
+        rejectUnauthorized: env.REDIS_TLS_REJECT_UNAUTHORIZED,
+        ca: env.REDIS_CA_CERT || undefined,
+      };
+    }
+  }
+  return undefined;
+}
 
 export const REDIS_FAILURE_MATRIX = {
   readThroughCache: {
@@ -186,8 +206,10 @@ export function getRedisClient(): Redis | null {
 
   if (!redisClient && env.REDIS_URL) {
     try {
+      const tls = resolveRedisTlsConfig(env.REDIS_URL);
       redisClient = new Redis(env.REDIS_URL, {
         lazyConnect: true,
+        ...(tls ? { tls } : {}),
         maxRetriesPerRequest: env.NODE_ENV === 'production' ? 3 : 1,
         retryStrategy: (times: number) => {
           if (env.NODE_ENV !== 'production' && times > 3) {
@@ -212,10 +234,11 @@ export function getRedisClient(): Redis | null {
 
       redisClient.on('error', (err: any) => {
         isRedisConnected = false;
+        const safeErr = redactSensitiveText(err?.message || err);
         if (env.NODE_ENV === 'production') {
-          console.error('[Redis Error] Connection failure in production:', err.message);
+          console.error('[Redis Error] Connection failure in production:', safeErr);
         } else if (env.LOG_LEVEL === 'debug') {
-          console.warn('[Redis Warning] Connection error in development:', err.message);
+          console.warn('[Redis Warning] Connection error in development:', safeErr);
         }
       });
 
@@ -225,19 +248,21 @@ export function getRedisClient(): Redis | null {
 
       redisClient.connect().catch((err: any) => {
         isRedisConnected = false;
+        const safeErr = redactSensitiveText(err?.message || err);
         if (env.NODE_ENV === 'production') {
-          console.error('[Redis Error] Failed to connect to Redis in production:', err.message);
+          console.error('[Redis Error] Failed to connect to Redis in production:', safeErr);
         } else if (env.LOG_LEVEL === 'debug') {
-          console.warn('[Redis Connect Note] Local Redis server not reachable, using in-memory store:', err.message);
+          console.warn('[Redis Connect Note] Local Redis server not reachable, using in-memory store:', safeErr);
         }
       });
     } catch (err: any) {
       isRedisConnected = false;
+      const safeErr = redactSensitiveText(err?.message || err);
       if (env.NODE_ENV === 'production') {
-        console.error('[Redis Init Fatal] Failed to initialize Redis in production:', err.message);
+        console.error('[Redis Init Fatal] Failed to initialize Redis in production:', safeErr);
         throw err;
       }
-      console.warn('[Redis Init] Failed to initialize client, using in-memory store:', err.message);
+      console.warn('[Redis Init] Failed to initialize client, using in-memory store:', safeErr);
     }
   }
 

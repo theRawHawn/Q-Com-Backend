@@ -51,7 +51,7 @@ export interface CreateOrderInput {
   deliveryLocation?: DeliveryLocationAddress;
   deliveryAddress?: DeliveryLocationAddress;
   jobSite?: DeliveryLocationAddress;
-  paymentMethod: string;
+  paymentMethod?: string;
   couponCode?: string;
   placeOfSupplyStateCode?: string;
   deliveryAddressId?: string;

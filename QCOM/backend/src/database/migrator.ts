@@ -45,9 +45,16 @@ export async function ensureMigrationTable(client?: { query: (text: string, para
  * Returns all migration files found in the migrations directory, sorted chronologically.
  */
 export function getMigrationFiles(customMigrationsDir?: string): { version: string; name: string; fullPath: string }[] {
-  const migrationsDir = customMigrationsDir || path.resolve(__dirname, '../../migrations');
-  if (!fs.existsSync(migrationsDir)) {
-    throw new Error(`[Migrator] Migrations directory not found: ${migrationsDir}`);
+  const candidates = customMigrationsDir
+    ? [customMigrationsDir]
+    : [
+        path.resolve(__dirname, '../../migrations'),
+        path.resolve(__dirname, '../../../migrations'),
+        path.resolve(process.cwd(), 'migrations'),
+      ];
+  const migrationsDir = candidates.find((dir) => fs.existsSync(dir));
+  if (!migrationsDir) {
+    throw new Error(`[Migrator] Migrations directory not found. Checked: ${candidates.join(', ')}`);
   }
 
   const files = fs.readdirSync(migrationsDir)

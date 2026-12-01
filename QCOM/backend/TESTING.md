@@ -1,7 +1,7 @@
 # QCOM Automated Testing Architecture & Suite Guide (TESTING)
 
 **Test Framework:** Node.js Native Test Runner / `tsx` Execution  
-**Current Test Coverage:** 63 Comprehensive Test Suites + Real PostgreSQL 16 / Redis 7.0.15 Integration Harness  
+**Current Test Coverage:** 64 Comprehensive Test Suites + Real PostgreSQL 16 / Redis 7.0.15 Integration Harness + Container Verification  
 **Required Real Services:** PostgreSQL 16 (`16.x`) & Redis **7.0.15** (`redis:7.0.15-alpine`)  
 
 ---
@@ -41,6 +41,11 @@ Before running `tests/run-all-tests.ts`, a mandatory preflight check (`verifyRed
   npx tsx QCOM/backend/scripts/pitr-verify.ts
   ```
 
+- **Run Reproducible Staging Load, Burst, Soak & Financial Suite:**
+  ```bash
+  npm --prefix QCOM/backend run load:staging -- --mode=all
+  ```
+
 - **Provision Least-Privilege PostgreSQL Roles (`qcom_migrator`, `qcom_app_runtime`, `qcom_readonly`):**
   ```bash
   npm --prefix QCOM/backend run db:roles:provision
@@ -58,7 +63,7 @@ Before running `tests/run-all-tests.ts`, a mandatory preflight check (`verifyRed
 
 ---
 
-## 3. Test Battery Organization & Suite Matrix (63 Suites)
+## 3. Test Battery Organization & Suite Matrix (64 Suites)
 
 | Milestone / Sprint | Suite File | Scope Covered |
 | :--- | :--- | :--- |
@@ -86,6 +91,7 @@ Before running `tests/run-all-tests.ts`, a mandatory preflight check (`verifyRed
 | **Independent Financial Integrity Verification & Remediation** | `sprint16-1-independent-financial-integrity.test.ts` | Duplicate-line merge & `distanceKm` bounds, quote ownership/merchant/single-use/drift checks, canonical POS idempotency fingerprint, discount remainder rounding, under-lock `PROMOTION_INACTIVE`, `FREE_DELIVERY` return safety, auto-linked parent invoice & 3-step sequential partial return ₹0.00 parity, 3-phase QC crash recovery, COA `5040` full unwind, Check `14E–14J` & Redis rate-limiter failure modes |
 | **Production Security, Privilege Isolation & Resilience** | `sprint16-2-production-security-and-resilience.test.ts` | Zero-downtime JWT previous-secret overlap, fail-closed `DATABASE_URL !== DATABASE_MIGRATION_URL`, Redis/URL/audit scrubbing, idempotent outbox consumers & worker jitter backoff, `/ready` `503 DRAINING` & prod redaction, admin observability metrics/alerts RBAC, DPDP consents/data-export/erasure & active-liability blocks |
 | **Production Infrastructure Readiness & Alerting** | `sprint16-3-production-readiness-and-alerting.test.ts` | Zod v4 validation, strict boolean `DATABASE_SSL_REJECT_UNAUTHORIZED`/`EINVOICING_ENABLED`, Phase E prod config checks & `provision-db-roles` prod guard, HSTS & `Permissions-Policy`, all 21 alert conditions, durable `operational_alert_events`, HMAC-SHA256 webhook sink & cooldown suppression, admin alert history/readiness RBAC, concurrent `Idempotency-Key` & worker heartbeat recovery |
+| **Cloud Staging, Container, Alerting & DR Verification** | `sprint16-4-cloud-staging-dr-verification.test.ts` | `Dockerfile`/`.dockerignore`/`tsconfig.build.json`/standalone `ioredis` & compiled migrator paths, `DEPLOYMENT_STAGE` cross-resource isolation, DB `DATABASE_SSL_MODE` & Redis `rediss://` TLS CA/validation helpers, secret scrubbing (`redactSensitiveText`), all 12 webhook delivery failure/HMAC/retry/cooldown/recovery scenarios, `COD_ONLY_MODE`, and load/soak smoke tests |
 
 ---
 
@@ -94,5 +100,5 @@ Before running `tests/run-all-tests.ts`, a mandatory preflight check (`verifyRed
 - Test suites execute against real PostgreSQL 16 (`qcom_test` or isolated schemas/databases) and real Redis **7.0.15**.
 - Migrations `001`–`034` are applied in order using PostgreSQL advisory locks (`pg_advisory_lock`).
 - Fixtures and initial seeds (`runSeeds()`) establish baseline roles, permissions, chart of accounts, statutory tax rules, and test merchants (including `EMP-001` with non-production Scrypt seed password `SEED_ADMIN_PASSWORD`).
-- GitHub Actions CI (`.github/workflows/ci.yml`) provisions PostgreSQL 16 and `redis:7.0.15-alpine`, runs `verify-redis-version.ts`, applies migrations `001`–`034`, runs `seed.ts`, enforces `npm --prefix QCOM/backend audit --omit=dev --audit-level=high`, executes all 63 backend test suites (`run-all-tests.ts`), executes `npm --prefix QCOM/backend run test:integration:real-services` against isolated containers (`postgres:16.6-alpine` & `redis:7.0.15-alpine`, including PostgreSQL role isolation & escalation checks across Migrations `033`–`034`, `qcom_readonly` secret exclusions, real `pg_dump`/`pg_restore` + corrupted dump rejection drill, isolated container WAL archiving & PITR cutoff verification via `scripts/pitr-verify.ts`, controlled concurrency/throughput benchmark via `scripts/capacity-benchmark.ts`, and failure-injection scenarios alongside the 200-way coupon race, QC locks, and Check 14 verification), and validates `tsc --noEmit` builds.
+- GitHub Actions CI (`.github/workflows/ci.yml`) provisions PostgreSQL 16 and `redis:7.0.15-alpine`, runs `verify-redis-version.ts`, applies migrations `001`–`034`, runs `seed.ts`, enforces `npm --prefix QCOM/backend audit --omit=dev --audit-level=high`, executes all 64 backend test suites (`run-all-tests.ts`), compiles `dist/` (`build:dist`), builds & inspects the standalone `QCOM/backend/Dockerfile` non-root container (`USER node`, zero devDeps/secrets, verified `app.js` + `ioredis` + `migrator.js` ESM load), executes `npm --prefix QCOM/backend run test:integration:real-services` against isolated containers (`postgres:16.6-alpine` & `redis:7.0.15-alpine`, including PG/Redis credential & timeout failure injections, concurrent duplicate HTTP order race, scarce-inventory concurrency, refund & COD remittance retry idempotency, real `pg_dump`/`pg_restore`, isolated WAL/PITR cutoff via `scripts/pitr-verify.ts`, `scripts/capacity-benchmark.ts`, and `scripts/load-and-soak-test.ts` baseline/burst/soak/financial runs), and validates root/backend `tsc --noEmit` & Vite builds.
 

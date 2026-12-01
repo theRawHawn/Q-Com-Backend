@@ -35,7 +35,7 @@ QCOM treats Redis as an **ephemeral coordination/rate-limit/cache plane**, never
 ---
 
 ## 3. Mitigation & Recovery
-1. Restore managed Redis primary/Sentinel failover or verify security group / TLS (`rediss://`) credentials.
+1. Restore managed Redis primary/Sentinel failover or verify security group / TLS (`rediss://`, `REDIS_TLS_REJECT_UNAUTHORIZED=true`, optional `REDIS_CA_CERT`) credentials; Redis error logs automatically scrub passwords via `redactSensitiveText()`.
 2. **Never switch fail-closed rate limiters (`otpRequest`, `otpVerify`, `paymentMutation`, `codRemittanceVerification`) to fail-open** as a shortcut — restore Redis instead.
 3. Verify Redis `maxmemory-policy` and memory usage; clear stale cache keys only if `OOM` is blocking rate-limit Lua `EVAL` writes.
 

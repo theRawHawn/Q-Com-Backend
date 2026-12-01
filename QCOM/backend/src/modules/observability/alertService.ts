@@ -1,6 +1,6 @@
 import crypto from 'node:crypto';
 import pg from 'pg';
-import { env } from '../../config/env.js';
+import { env, redactSensitiveText } from '../../config/env.js';
 import { checkDatabaseHealth, getPool } from '../../database/connection.js';
 import { checkRedisHealth } from '../../database/redis.js';
 import { AlertEvaluation, metricsService } from './metricsService.js';
@@ -150,9 +150,10 @@ class OperationalAlertService {
         }
         lastErr = `Webhook HTTP ${res.status}`;
       } catch (err: any) {
-        lastErr = err?.name === 'TimeoutError'
+        const rawErr = err?.name === 'TimeoutError'
           ? `Webhook request timed out after ${params.timeoutMs}ms`
           : (err?.message || 'Webhook delivery failed');
+        lastErr = redactSensitiveText(rawErr);
       }
 
       if (attempt < totalAttempts) {
@@ -318,7 +319,7 @@ class OperationalAlertService {
             this.lastDispatchedByDedupeKey.set(dedupeKey, nowMs);
           } else {
             deliveryStatus = 'FAILED';
-            deliveryError = dispatchRes.error;
+            deliveryError = redactSensitiveText(dispatchRes.error);
             failedDeliveryCount++;
             metricsService.recordDependencyTimeout('webhook');
             console.warn(`[OperationalAlert] Delivery failed for '${alert.id}': ${deliveryError}`);
@@ -490,8 +491,10 @@ class OperationalAlertService {
 
     return {
       environment: process.env.NODE_ENV || env.NODE_ENV,
+      deploymentStage: process.env.DEPLOYMENT_STAGE || env.DEPLOYMENT_STAGE || (process.env.NODE_ENV || env.NODE_ENV),
       paymentPosture: {
         mode: process.env.PAYMENT_MODE || env.PAYMENT_MODE,
+        codOnlyMode: (process.env.COD_ONLY_MODE ?? String(env.COD_ONLY_MODE)) === 'true',
         gatewaySelected: (process.env.PAYMENT_MODE || env.PAYMENT_MODE) === 'production',
         onlinePaymentsAvailable: (process.env.PAYMENT_MODE || env.PAYMENT_MODE) !== 'none',
       },

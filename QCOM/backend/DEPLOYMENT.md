@@ -1,9 +1,9 @@
 # QCOM Platform — Production Deployment, Database Isolation & Recovery Guide (DEPLOYMENT)
 
-**Target Runtime:** Node.js v20+ / v22+ Containerized Monolith (`QCOM/backend`)  
-**PostgreSQL:** PostgreSQL 16+ (Least-Privilege Role Separation Enforced)  
-**Redis:** Managed Redis HA Cluster `>= 7.0.15` (Local Integration/CI pinned to `redis:7.0.15-alpine`)  
-**Payment Gateway Posture:** Gateway-Neutral (`PAYMENT_MODE=none` until Founder/Legal/Security gateway onboarding)
+**Target Runtime:** Node.js v22 LTS Containerized Monolith (`QCOM/backend/Dockerfile`, `dist/src/server.js`)  
+**PostgreSQL:** PostgreSQL 16+ (Least-Privilege Role Separation & `DATABASE_SSL_MODE=verify-full` Enforced)  
+**Redis:** Managed Redis HA Cluster `>= 7.0.15` (`rediss://`, `REDIS_TLS_REJECT_UNAUTHORIZED=true`)  
+**Payment Gateway Posture:** Gateway-Neutral (`PAYMENT_MODE=none` until Founder/Legal/Security gateway onboarding; optional `COD_ONLY_MODE=true` for COD-only rollout)
 
 ---
 
@@ -21,20 +21,24 @@ Production **MUST NOT** run API traffic under a database owner, migrator, or sup
 
 ---
 
-## 2. Release & Migration Policy (No Auto-Migration on API Boot)
+## 2. Container Packaging & Release Policy (No Auto-Migration on API Boot)
 
-1. API containers (`dist/server.js`) **never** execute schema migrations automatically during boot.
-2. Run migrations strictly in a dedicated pre-rollout deployment step using `DATABASE_MIGRATION_URL`:
+1. Build the standalone multi-stage container image (`QCOM/backend/Dockerfile`, `node:22-alpine`, non-root `USER node`, zero `devDependencies`/tests/dotenv files, `npm run build:dist`):
+   ```bash
+   docker build -f QCOM/backend/Dockerfile -t qcom-backend:<tag> QCOM/backend
+   ```
+2. API containers (`node dist/src/server.js`) **never** execute schema migrations automatically during boot.
+3. Run migrations strictly in a dedicated pre-rollout deployment step using `DATABASE_MIGRATION_URL`:
    ```bash
    DATABASE_MIGRATION_URL="postgresql://qcom_migrator:***@<db-host>:5432/qcom_prod" \
-   npm --prefix QCOM/backend run db:migrate
+   npm --prefix QCOM/backend run db:migrate:prod
    ```
-3. Immediately sync least-privilege role grants for newly created tables:
+4. Immediately sync least-privilege role grants for newly created tables:
    ```bash
    DATABASE_URL="postgresql://qcom_migrator:***@<db-host>:5432/qcom_prod" \
    npm --prefix QCOM/backend run db:roles:provision
    ```
-4. Deploy API containers configured with `DATABASE_URL` (`qcom_app_runtime`) and `DATABASE_REPORTING_URL` (`qcom_readonly`).
+5. Deploy API containers configured with `NODE_ENV=production`, explicit `DEPLOYMENT_STAGE=staging|production` (enforcing cross-stage DB/Redis/webhook isolation), `DATABASE_SSL_MODE=verify-full`, `REDIS_TLS_REJECT_UNAUTHORIZED=true`, `DATABASE_URL` (`qcom_app_runtime`), and `DATABASE_REPORTING_URL` (`qcom_readonly`). For COD-only launch while `PAYMENT_MODE=none`, set `COD_ONLY_MODE=true` (paired with UI support).
 
 ---
 
@@ -61,7 +65,7 @@ Production **MUST NOT** run API traffic under a database owner, migrator, or sup
 
 - Authenticated Admin endpoints: `GET /api/v1/admin/observability/metrics`, `GET /api/v1/admin/observability/alerts` (`?dispatch=true`), `GET /api/v1/admin/observability/alerts/history`, and `GET /api/v1/admin/observability/readiness`.
 - Triggered alerts persist to PostgreSQL `operational_alert_events` (`Migration 034`) with anti-storm cooldown (`ALERT_COOLDOWN_SECONDS`, default `300`s). External delivery remains honestly reported as `UNCONFIGURED` until `ALERT_WEBHOOK_URL` (`https://` required in prod) + `ALERT_WEBHOOK_SECRET` (>= 16 chars) are provisioned (`HMAC-SHA256` signed via `X-QCOM-Alert-Signature`).
-- Follow runbooks `QCOM/backend/runbooks/01-postgresql-outage.md` through `12-wal-pitr-and-disaster-recovery.md` for triage, backup/PITR recovery, alerting SLA escalation, key rotation (`JWT_ACCESS_SECRET_PREVIOUS` zero-downtime overlap), and DPDP compliance operations.
+- Follow runbooks `QCOM/backend/runbooks/01-postgresql-outage.md` through `13-cloud-staging-and-load-soak-testing.md` for triage, backup/PITR recovery, alerting SLA escalation, key rotation (`JWT_ACCESS_SECRET_PREVIOUS` zero-downtime overlap), DPDP compliance operations, and staging load/soak execution (`npm --prefix QCOM/backend run load:staging`).
 
 ---
 

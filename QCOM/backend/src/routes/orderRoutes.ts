@@ -143,6 +143,8 @@ orderRouter.post('/create', authenticate, checkoutRateLimiter, async (req: Reque
     const pid = String(i.id || i.productId || '');
     canonicalItemsMap.set(pid, (canonicalItemsMap.get(pid) || 0) + Number(i.quantity || 1));
   }
+  const isCodOnlyMode = process.env.COD_ONLY_MODE === 'true';
+  const effectivePaymentMethod = paymentMethod || (isCodOnlyMode ? 'Pay on Delivery' : 'Instant UPI');
   const normalizedPayload = {
     userId: req.auth!.userId,
     items: Array.from(canonicalItemsMap.entries())
@@ -153,7 +155,7 @@ orderRouter.post('/create', authenticate, checkoutRateLimiter, async (req: Reque
       longitude: normalizedDeliveryLocation.longitude,
       address: normalizedDeliveryLocation.address || '',
     },
-    paymentMethod: paymentMethod || 'Instant UPI',
+    paymentMethod: effectivePaymentMethod,
     couponCode: couponCode || null,
     isGstEnabled: !!isGstEnabled,
     gstin: gstin || null,
@@ -371,7 +373,7 @@ orderRouter.post('/create', authenticate, checkoutRateLimiter, async (req: Reque
       placeOfSupplyStateCode: placeOfSupplyStateCode ? String(placeOfSupplyStateCode) : undefined,
       expectedTotal: expectedTotal !== undefined ? Number(expectedTotal) : undefined,
       quoteId: quoteId ? String(quoteId) : undefined,
-      paymentMethod: paymentMethod || 'Instant UPI',
+      paymentMethod: effectivePaymentMethod,
       couponCode,
       isGstEnabled,
       gstin,

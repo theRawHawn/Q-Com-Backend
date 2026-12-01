@@ -18,7 +18,8 @@ let rebuildIntervalTimer: NodeJS.Timeout | null = null;
 let inventoryReaperTimer: NodeJS.Timeout | null = null;
 
 const server = app.listen(env.PORT, async () => {
-  console.log(`[QCOM Backend] Server started on port ${env.PORT} (NODE_ENV: ${env.NODE_ENV})`);
+  const stage = env.DEPLOYMENT_STAGE || env.NODE_ENV;
+  console.log(`[QCOM Backend] Server started on port ${env.PORT} (NODE_ENV: ${env.NODE_ENV}, STAGE: ${stage})`);
   console.log(`[QCOM Backend] Database Target: ${sanitizeConnectionString(env.DATABASE_POOL_URL || env.DATABASE_URL)}`);
   const requestTimeoutMs = env.HTTP_REQUEST_TIMEOUT_MS ?? 30000;
   server.requestTimeout = requestTimeoutMs;

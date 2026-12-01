@@ -36,6 +36,16 @@ export class OrderService {
    * Creates a new authoritative order within a PostgreSQL transaction
    */
   public async createOrder(input: CreateOrderInput): Promise<{ order: OrderRecord; pricingSnapshot: any }> {
+    const isCodOnlyMode = (process.env.COD_ONLY_MODE ?? String(env.COD_ONLY_MODE)) === 'true';
+    const effectivePaymentMethod = input.paymentMethod || (isCodOnlyMode ? 'Pay on Delivery' : 'Instant UPI');
+    if (isCodOnlyMode && !isCodPaymentMethod(effectivePaymentMethod)) {
+      throw new PricingEngineError(
+        'ONLINE_PAYMENT_DISABLED_COD_ONLY',
+        `Online payment method '${effectivePaymentMethod}' is disabled while COD_ONLY_MODE=true. Select Cash/Pay on Delivery.`,
+        503
+      );
+    }
+
     const pool = getPool();
 
     // 1. Resolve merchant
@@ -183,7 +193,7 @@ export class OrderService {
 
       // Only immediately commit stock upon order placement for Cash on Delivery (Pay on Delivery) orders.
       // Online payment orders retain RESERVED status until payment verification / capture confirms payment.
-      const isCod = isCodPaymentMethod(input.paymentMethod);
+      const isCod = isCodPaymentMethod(effectivePaymentMethod);
       if (isCod) {
         await inventoryService.commitStock(orderId, client);
       }
@@ -245,7 +255,7 @@ export class OrderService {
         pricingQuote.quoteId,
         pricingQuote.platformDiscountSubsidy || '0.00',
         pricingQuote.sellerDiscountAmount || '0.00',
-        input.paymentMethod || 'Instant UPI',
+        effectivePaymentMethod,
         deliveryOtp,
         handoverToken,
         JSON.stringify(deliveryDest),

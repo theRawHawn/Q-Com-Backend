@@ -44,7 +44,7 @@
 ---
 
 ## 3. Mitigation & Safe Recovery
-1. **If primary PG is unreachable:** Verify managed PostgreSQL failover status / network ACLs / TLS certificate expiry (`DATABASE_SSL_REJECT_UNAUTHORIZED=true`). Do NOT disable TLS (`false`) or switch `DATABASE_URL` to a superuser/migrator role.
+1. **If primary PG is unreachable:** Verify managed PostgreSQL failover status / network ACLs / TLS certificate expiry (`DATABASE_SSL_MODE=verify-full`, `DATABASE_SSL_REJECT_UNAUTHORIZED=true`, optional `DATABASE_CA_CERT`). Pool/query error logs automatically scrub credentials via `redactSensitiveText()`. Do NOT set `DATABASE_SSL_MODE=disable` or `false` on remote hosts or switch `DATABASE_URL` to a superuser/migrator role.
 2. **If lock contention / stuck idle-in-transaction session:** Cancel or terminate only the confirmed stuck PID (`SELECT pg_terminate_backend(<pid>);`). Never run `UPDATE`/`DELETE` directly on `general_ledger_entries`, `ledger_journal_batches`, `orders`, or `credit_notes`.
 3. **If connection pool saturation:** Verify `DATABASE_MAX_POOL_SIZE` against RDS/managed `max_connections` (or PgBouncer pool limit) and `DATABASE_STATEMENT_TIMEOUT_MS` (default `10000` ms).
 4. **If stuck migration advisory lock after dead runner:** Verify no `scripts/migrate.ts` container is live, then release via `SELECT pg_advisory_unlock(42424242);`.
