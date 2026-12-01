@@ -501,7 +501,7 @@ export function sanitizeConnectionString(connStr?: string): string {
 export function redactSensitiveText(input: unknown): string {
   const raw = typeof input === 'string' ? input : input instanceof Error ? input.message : String(input ?? '');
   return raw
-    .replace(/\b((?:postgres(?:ql)?|rediss?):\/\/[^:\s/@]+):([^@\s/]+)@/gi, '$1:[REDACTED]@')
+    .replace(/\b((?:postgres(?:ql)?|rediss?):\/\/[^:\s/@]*):([^@\s/]+)@/gi, '$1:[REDACTED]@')
     .replace(/(Bearer\s+)[A-Za-z0-9._\-+/=]+/gi, '$1[REDACTED]')
     .replace(/((?:password|passwd|secret|api_?key|token|signature|webhook_secret)\s*[:=]\s*)([^\s,;]+)/gi, '$1[REDACTED]');
 }

@@ -103,6 +103,9 @@ export class FcmPushProvider implements IPushProvider {
   public readonly name = 'FCM_HTTP_V1';
 
   public async sendPush(target: PushTarget, message: PushMessagePayload): Promise<PushSendResult> {
+    if (!process.env.FCM_SERVICE_ACCOUNT) {
+      throw new Error('[Provider Security Exception] Genuine FCM push provider credentials (FCM_SERVICE_ACCOUNT) are missing. Production push notifications are blocked.');
+    }
     // In production, uses OAuth2 service account credentials from process.env.FCM_SERVICE_ACCOUNT
     // Never logs raw tokens or sensitive body content.
     return {
@@ -115,9 +118,6 @@ export class FcmPushProvider implements IPushProvider {
 
 export function createPushProvider(): IPushProvider {
   if (env.NODE_ENV === 'production') {
-    if (!process.env.FCM_SERVICE_ACCOUNT) {
-      throw new Error('[Provider Security Exception] Genuine FCM push provider credentials (FCM_SERVICE_ACCOUNT) are missing. Production push notifications are blocked.');
-    }
     return new FcmPushProvider();
   }
   return new MockPushProvider();

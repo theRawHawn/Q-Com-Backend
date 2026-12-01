@@ -232,13 +232,45 @@ export class MockPayoutProvider implements PayoutProvider {
   }
 }
 
-let defaultPayoutProvider: PayoutProvider | null = null;
+export class DisabledPayoutProvider implements PayoutProvider {
+  public readonly name = 'DISABLED_PAYOUT_PROVIDER';
 
-export function getPayoutProvider(): PayoutProvider {
-  if (env.NODE_ENV === 'production') {
+  public async disburseMerchantPayout(): Promise<PayoutDisbursementResult> {
+    throw new Error(
+      '[Provider Security Exception] Production merchant payout execution refused: Live banking payout rail is not configured.'
+    );
+  }
+
+  public async disburseRiderPayout(): Promise<PayoutDisbursementResult> {
+    throw new Error(
+      '[Provider Security Exception] Production delivery partner payout execution refused: Live banking payout rail is not configured.'
+    );
+  }
+
+  public async getPayoutStatus(): Promise<PayoutStatusResult> {
     throw new Error(
       '[Provider Security Exception] No genuine production payout provider is configured. Production launch remains blocked for banking disbursements.'
     );
+  }
+
+  public async getPayoutByIdempotencyKey(): Promise<PayoutDisbursementResult | null> {
+    return null;
+  }
+
+  public verifyWebhookSignature(): boolean {
+    return false;
+  }
+}
+
+let defaultPayoutProvider: PayoutProvider | null = null;
+let disabledPayoutProvider: PayoutProvider | null = null;
+
+export function getPayoutProvider(): PayoutProvider {
+  if (env.NODE_ENV === 'production') {
+    if (!disabledPayoutProvider) {
+      disabledPayoutProvider = new DisabledPayoutProvider();
+    }
+    return disabledPayoutProvider;
   }
   if (!defaultPayoutProvider) {
     defaultPayoutProvider = new MockPayoutProvider();

@@ -56,11 +56,8 @@ export class MockOtpProvider implements IOtpProvider {
  */
 export class ProductionSmsProvider implements IOtpProvider {
   constructor() {
-    if (env.NODE_ENV === 'production') {
-      throw new Error(
-        '[Provider Security Exception] Genuine live telephony SMS provider (Twilio / Exotel / AWS SNS) is not integrated. Mock OTP delivery is strictly prohibited in production.'
-      );
-    }
+    // Constructed safely so container can boot health/catalog/admin/COD APIs;
+    // actual SMS dispatch in production remains strictly fail-closed in sendOtp().
   }
 
   async sendOtp(phone: string, otp: string, purpose: string): Promise<OtpSendResult> {

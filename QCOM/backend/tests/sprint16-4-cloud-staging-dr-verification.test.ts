@@ -175,6 +175,11 @@ export async function runSprint16_4CloudStagingDrVerificationTests(): Promise<vo
     assert.ok(!scrubbed.includes('jwt.abc.def'), 'Bearer JWT must be scrubbed from logs');
     assert.ok(!scrubbed.includes('TopSecretValue'), 'password= assignment must be scrubbed');
     assert.ok(!scrubbed.includes('HookSecret999'), 'webhook_secret assignment must be scrubbed');
+    const scrubbedEmptyUserRedis = redactSensitiveText(
+      'connect redis://:EmptyUserRedisSecret123!@10.0.0.5:6379/0 rediss://:TlsRedisSecret456!@cache.internal:6380/0'
+    );
+    assert.ok(!scrubbedEmptyUserRedis.includes('EmptyUserRedisSecret123!'), 'Username-less redis:// password must be scrubbed');
+    assert.ok(!scrubbedEmptyUserRedis.includes('TlsRedisSecret456!'), 'Username-less rediss:// password must be scrubbed');
     console.log('✓ [16.4-3] TLS helper resolution (including IPv6 ::1) & log secret scrubbing verified.');
 
     // -------------------------------------------------------------------------
