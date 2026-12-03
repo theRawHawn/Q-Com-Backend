@@ -50,5 +50,5 @@
 
 ## 4. DPDP Privacy Controls & Known Dependency Audit Status
 - **DPDP Act 2023 Baseline (`src/modules/customers/customerService.ts`):** Granular opt-in/opt-out consent tracking (`user_privacy_consents` + immutable `user_privacy_consent_history`), portable user data export (`/api/v1/profile/data-export`), and financial-safe erasure (`/api/v1/profile/erasure`) blocking active/in-flight orders or unsettled rider COD liabilities (`409`) while retaining statutory GST invoices, credit notes, and GL records under explicit legal retention basis. Legal privacy notice copy and DPO escalation workflows remain subject to legal/DPO sign-off before public launch.
-- **Dependency Audit (`npm audit`):** Upgraded `zod` from `^3.22.4` to `^4.6.7`, eliminating `GHSA-mrhx-c7xc-m3w5` (`npm --prefix QCOM/backend audit --omit=dev --audit-level=high` reports `0 vulnerabilities`, and CI enforces this audit gate on every run).
+- **Dependency Audit (`npm audit`):** Upgraded `zod` (`^4.6.7`, `GHSA-mrhx-c7xc-m3w5`) and `ws` (`^8.23.1`, `GHSA-37g9-w4hg-h9qr`), so `npm --prefix QCOM/backend audit --omit=dev --audit-level=high` reports `0 vulnerabilities` (enforced in CI on every run).
 - **Third-Party OAuth / SSO:** OAuth2/OIDC social or enterprise SSO flows are not implemented in QCOM; authentication uses Phone OTP (Customer/Seller/Rider) and Employee Code + Scrypt password (Admin).

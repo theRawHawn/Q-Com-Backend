@@ -610,19 +610,28 @@ export class GeoAdminService {
         throw new GeoError('VERSION_CONFLICT', 'City was modified concurrently. Refresh and retry.', 409);
       }
 
+      const now = new Date();
       const res = await client.query(
         `UPDATE cities
             SET status = $2,
                 suspension_reason = $3,
-                activated_at = CASE WHEN $2 = 'ACTIVE' THEN NOW() ELSE activated_at END,
-                suspended_at = CASE WHEN $2 = 'SUSPENDED' THEN NOW() ELSE suspended_at END,
-                deactivated_at = CASE WHEN $2 = 'INACTIVE' THEN NOW() ELSE deactivated_at END,
+                activated_at = COALESCE($4, activated_at),
+                suspended_at = COALESCE($5, suspended_at),
+                deactivated_at = COALESCE($6, deactivated_at),
                 version = version + 1,
-                updated_by = $4,
+                updated_by = $7,
                 updated_at = NOW()
           WHERE id = $1
           RETURNING *`,
-        [cityId, status, status === 'SUSPENDED' ? params.reason || null : null, actor.actorId]
+        [
+          cityId,
+          status,
+          status === 'SUSPENDED' ? params.reason || null : null,
+          status === 'ACTIVE' ? now : null,
+          status === 'SUSPENDED' ? now : null,
+          status === 'INACTIVE' ? now : null,
+          actor.actorId,
+        ]
       );
       const next = res.rows[0];
       await this.recordGeoAudit(client, {
@@ -814,19 +823,28 @@ export class GeoAdminService {
         throw new GeoError('VERSION_CONFLICT', 'Operational zone was modified concurrently. Refresh and retry.', 409);
       }
 
+      const now = new Date();
       const res = await client.query(
         `UPDATE operational_zones
             SET status = $2,
                 suspension_reason = $3,
-                activated_at = CASE WHEN $2 = 'ACTIVE' THEN NOW() ELSE activated_at END,
-                suspended_at = CASE WHEN $2 = 'SUSPENDED' THEN NOW() ELSE suspended_at END,
-                deactivated_at = CASE WHEN $2 = 'INACTIVE' THEN NOW() ELSE deactivated_at END,
+                activated_at = COALESCE($4, activated_at),
+                suspended_at = COALESCE($5, suspended_at),
+                deactivated_at = COALESCE($6, deactivated_at),
                 version = version + 1,
-                updated_by = $4,
+                updated_by = $7,
                 updated_at = NOW()
           WHERE id = $1
           RETURNING *`,
-        [zoneId, status, status === 'SUSPENDED' ? params.reason || null : null, actor.actorId]
+        [
+          zoneId,
+          status,
+          status === 'SUSPENDED' ? params.reason || null : null,
+          status === 'ACTIVE' ? now : null,
+          status === 'SUSPENDED' ? now : null,
+          status === 'INACTIVE' ? now : null,
+          actor.actorId,
+        ]
       );
       const next = res.rows[0];
       await this.recordGeoAudit(client, {
@@ -1154,19 +1172,28 @@ export class GeoAdminService {
         }
       }
 
+      const now = new Date();
       const res = await client.query(
         `UPDATE delivery_areas
             SET status = $2,
                 suspension_reason = $3,
-                activated_at = CASE WHEN $2 = 'ACTIVE' THEN NOW() ELSE activated_at END,
-                suspended_at = CASE WHEN $2 = 'SUSPENDED' THEN NOW() ELSE suspended_at END,
-                deactivated_at = CASE WHEN $2 = 'INACTIVE' THEN NOW() ELSE deactivated_at END,
+                activated_at = COALESCE($4, activated_at),
+                suspended_at = COALESCE($5, suspended_at),
+                deactivated_at = COALESCE($6, deactivated_at),
                 version = version + 1,
-                updated_by = $4,
+                updated_by = $7,
                 updated_at = NOW()
           WHERE id = $1
           RETURNING *`,
-        [areaId, status, status === 'SUSPENDED' ? params.reason || null : null, actor.actorId]
+        [
+          areaId,
+          status,
+          status === 'SUSPENDED' ? params.reason || null : null,
+          status === 'ACTIVE' ? now : null,
+          status === 'SUSPENDED' ? now : null,
+          status === 'INACTIVE' ? now : null,
+          actor.actorId,
+        ]
       );
       const next = res.rows[0];
       await this.recordGeoAudit(client, {
