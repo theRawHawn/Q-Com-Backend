@@ -4,9 +4,9 @@
 **Release Candidate Baseline:** `v1.0.0-rc6`  
 **Verification Categories Explicitly Distinguished:**  
 - **Implemented:** Code & migrations written in repository (`QCOM/backend/**` + `.github/workflows/ci.yml`).
-- **Unit tested:** Executed via `tsx` / `pg-mem` test harnesses (`sprint16-5-geographic-serviceability.test.ts` + targeted security/pricing/migration/DR suites locally; all 65 suites in `run-all-tests.ts` in CI).
-- **Integration tested / Real-service tested:** Executed against real isolated `postgis/postgis:16-3.4-alpine` + `redis:7.0.15-alpine` containers (`test:integration:real-services` in GitHub Actions CI — *(pending CI completion / populated post-run)*).
-- **Docker verified:** Multi-stage `node:22-alpine` non-root `QCOM/backend/Dockerfile` build + ESM/migration count (`>= 35`) + container boot verified in GitHub Actions CI *(pending CI completion / populated post-run)*.
+- **Unit tested:** Executed via `tsx` / `pg-mem` test harnesses (`sprint16-5-geographic-serviceability.test.ts` — 6/6 groups; all **65 suites** in `run-all-tests.ts` passed in **`47.42s`** in CI Run `47046682399`).
+- **Integration tested / Real-service tested:** Executed and **PASSED** against real isolated `postgis/postgis:16-3.4-alpine` (**PostgreSQL 16.4 + PostGIS 3.4.3**) + **`redis:7.0.15-alpine`** containers (`test:integration:real-services` in GitHub Actions CI Run `47046682399`, Job `144048099454`).
+- **Docker verified:** Multi-stage `node:22-alpine` non-root (`node`) `QCOM/backend/Dockerfile` build, dev-dep stripping (`tsx`/`pg-mem`/`typescript`/`.env`/`tests` absent), ESM + `ioredis` boot, and `CONTAINER_MIGRATIONS_COUNT=35` verified in GitHub Actions CI Run `47046682399`, Job `144048099114`.
 - **Cloud staging verified:** **NOT PERFORMED** (no managed cloud PostgreSQL/PostGIS/Redis environment provisioned in-repo).
 - **Production verified:** **NOT PERFORMED** (live production requires managed infra, PSP, Tax/Legal/DPO sign-off, and Founder Launch Geography approval).
 
@@ -225,10 +225,15 @@ Every geographic creation, field update, capacity change, lifecycle status trans
 
 ## P. Performance Measurements
 
-- **Measured In-Memory Functional Benchmark (`sprint16-5-geographic-serviceability.test.ts`, local sandbox):**
-  - Completed all 6 test groups cleanly (`exit 0`).
-- **Real PostgreSQL 16 + PostGIS 3.4 Benchmark (220 active synthetic `PG16-BENCH-*` polygons, 120 concurrent uncached `ST_Covers` + `ST_Distance` requests at concurrency `12`, CI `real-services-integration`):**
-  - *(Pending GitHub Actions CI completion — will be populated with exact CI log measurements (`Execution Time`, `p50`, `p95`, `p99`) prior to final sign-off).*
+- **Measured In-Memory Functional Suite (`sprint16-5-geographic-serviceability.test.ts`):**
+  - Completed all **6/6 test groups** cleanly (`exit 0`); included in full CI 65-suite run (`47.42s` total).
+- **Real PostgreSQL 16.4 + PostGIS 3.4.3 + Redis 7.0.15 Benchmark (CI Run `47046682399`, Job `144048099454`):**
+  - **Dataset & Concurrency:** **220 active synthetic `PG16-BENCH-*` delivery polygons**, **120 concurrent uncached `ST_Covers` + spheroidal `ST_Distance` requests** at concurrency `12` (`bypassCache: true`).
+  - **GiST Index Plan Verification (`EXPLAIN (ANALYZE, FORMAT JSON)` with `SET LOCAL enable_seqscan = off`):** Verified **`idx_geo_boundary_versions_geom_gist`** execution plan in **`206.703 ms`** across initial planner warm-up + query execution.
+  - **Uncached Serviceability Lookup Latency Distribution:**
+    - **`p50`:** **`7.5 ms`**
+    - **`p95`:** **`18.23 ms`** *(well below the `< 250 ms` SLO gate)*
+    - **`p99`:** **`52.11 ms`**
 
 ---
 
@@ -244,11 +249,14 @@ Every geographic creation, field update, capacity change, lifecycle status trans
 ## R. Real PostgreSQL / PostGIS Verification
 
 - **Docker & CI PostGIS Image:** `postgis/postgis:16-3.4-alpine` configured in `.github/workflows/ci.yml`, `docker-compose.integration.yml`, `docker-compose.staging.yml`, and `scripts/pitr-verify.ts`.
-- **Real PostGIS Integration Verification (`tests/integration/real-services.test.ts` -> `runSprint16_5PostgisChecks`, CI `real-services-integration` job):**
-  - Verifies PostGIS extension presence & `PostGIS_Full_Version()` *(exact version string pending CI log)*.
-  - Verifies GiST indexes (`idx_geo_boundary_versions_geom_gist`, `idx_geo_boundary_versions_geog_gist`) used via `EXPLAIN (ANALYZE, FORMAT JSON)` query plan *(exact execution time pending CI log)*.
-  - Verifies real PostGIS `ST_IsValid`, `ST_Covers` (interior + edge inclusion + hole exclusion), `ST_Intersects` / `ST_Touches` (adjacent vs overlapping enforcement), `ST_Distance` store selection, Redis `geo:catalog_version` invalidation on `SUSPENDED` transition, and `qcom_app_runtime` PostgreSQL role `GEO_HISTORY_IMMUTABLE` / `DELETE` denial.
-  - Verifies fresh PostgreSQL database migration (`001`–`035`) AND upgrade migration path (`migrations.test.ts`).
+- **Real PostGIS Integration Verification (`tests/integration/real-services.test.ts` -> `runSprint16_5PostgisChecks`, CI Run `47046682399`, Job `144048099454` — PASSED):**
+  - **Engine Versions Verified:**
+    - `PostgreSQL 16.4 on x86_64-pc-linux-musl, compiled by gcc (Alpine 13.2.1_git20240309) 13.2.1 20240309, 64-bit`
+    - `POSTGIS="3.4.3 0" [EXTENSION] PGSQL="160" GEOS="3.12.2-CAPI-1.18.2" PROJ="9.4.0 NETWORK_ENABLED=OFF URL_ENDPOINT=https://cdn.proj.org USER_WRITABLE_DIRECTORY=/var/lib/postgresql/.local/share/proj DATABASE_PATH=/usr/share/proj/proj.db" LIBXML="2.12.7" LIBJSON="0.17" LIBPROTOBUF="1.5.0" WAGYU="0.5.0 (Internal)"`
+    - `redis_version:7.0.15`
+  - **Spatial Indexes:** Verified GiST index **`idx_geo_boundary_versions_geom_gist`** selected via `EXPLAIN (ANALYZE, FORMAT JSON)` (`Execution Time: 206.703 ms`).
+  - **Predicates & Data Integrity:** Verified real PostGIS `ST_IsValid` (`23514` rejection on self-intersecting raw geometry), `ST_Covers` (interior match + exact edge inclusive + interior hole exclusion), `ST_Intersects` / `ST_Touches` (adjacent shared-border `PG16-AREA-ADJ` allowed vs interior overlapping `PG16-AREA-OVLP` rejected `409 OVERLAPPING_DELIVERY_AREA`), spheroidal `ST_Distance` store ranking, Redis `geo:catalog_version` cache hit & instant invalidation on `SUSPENDED` transition, and `qcom_app_runtime` PostgreSQL role least-privilege boundaries (executes `ST_Covers(...)`, denied `DELETE` SQLSTATE `42501`, blocked by `GEO_HISTORY_IMMUTABLE` trigger).
+  - **Migration Paths:** Verified fresh PostgreSQL database migration (`001`–`035`), standalone container migration count (`CONTAINER_MIGRATIONS_COUNT=35`), and upgrade migration path (`migrations.test.ts`).
 
 ---
 
@@ -266,7 +274,12 @@ Every geographic creation, field update, capacity change, lifecycle status trans
   - `npm --prefix QCOM/backend run build`: **PASSED**
   - `npm --prefix QCOM/backend run build:dist`: **PASSED**
   - `npm run build`: **PASSED**
-- **Full 65-Suite Battery (`run-all-tests.ts`), Standalone Docker Container Boot, and Real PG16/PostGIS/Redis Integration Harness:** Scheduled and verified in GitHub Actions CI *(results populated post-CI)*.
+- **Full 65-Suite Battery, Audit, Build & Standalone Container Boot (GitHub Actions CI Run `47046682399`, Job `144048099114` — PASSED):**
+  - `npm --prefix QCOM/backend audit --omit=dev --audit-level=high`: **`found 0 vulnerabilities`** (resolved `ws` advisory `GHSA-37g9-w4hg-h9qr` with `ws ^8.23.1`).
+  - `npx tsx QCOM/backend/scripts/migrate.ts` (`001`–`035`) & `seed.ts`: **PASSED**.
+  - `npx tsx QCOM/backend/tests/run-all-tests.ts`: **`ALL TESTS & FOUR-APPLICATION COMPATIBILITY PASSED in 47.42s!`** (including `ALL SPRINT 16.5 GEOGRAPHIC SERVICEABILITY TESTS PASSED (6/6 groups)!`).
+  - `tsc --noEmit`, `npm run lint`, `QCOM/backend run build`, `QCOM/backend run build:dist`, `npm run build`: **ALL PASSED**.
+  - Standalone `QCOM/backend/Dockerfile` inspection: **`Container runtime user: node`**, **`CONTAINER_MIGRATIONS_COUNT=35`**, **`CONTAINER_ESM_AND_IOREDIS_OK`** (`tsx`, `pg-mem`, `typescript`, `.env`, `tests`, `runbooks` verified stripped).
 
 ---
 
@@ -324,25 +337,29 @@ Every geographic creation, field update, capacity change, lifecycle status trans
 - `.github/workflows/ci.yml`
 - `QCOM/backend/docker-compose.integration.yml`
 - `QCOM/backend/docker-compose.staging.yml`
+- `QCOM/backend/package.json`
+- `QCOM/backend/package-lock.json`
 - `QCOM/backend/scripts/pitr-verify.ts`
 - `QCOM/backend/scripts/provision-db-roles.ts`
+- `QCOM/backend/seeds/seedData.ts`
 - `QCOM/backend/src/app.ts`
 - `QCOM/backend/src/middleware/auth.ts`
 - `QCOM/backend/src/middleware/rateLimiter.ts`
+- `QCOM/backend/src/modules/audit/auditService.ts`
 - `QCOM/backend/src/modules/auth/jwt.ts`
-- `QCOM/backend/src/modules/customers/customerTypes.ts`
 - `QCOM/backend/src/modules/customers/customerService.ts`
-- `QCOM/backend/src/routes/customerRoutes.ts`
-- `QCOM/backend/src/modules/pricing/cartService.ts`
-- `QCOM/backend/src/routes/cartRoutes.ts`
-- `QCOM/backend/src/modules/pricing/pricingTypes.ts`
-- `QCOM/backend/src/modules/pricing/pricingEngine.ts`
-- `QCOM/backend/src/routes/pricingRoutes.ts`
-- `QCOM/backend/src/modules/orders/orderTypes.ts`
+- `QCOM/backend/src/modules/customers/customerTypes.ts`
 - `QCOM/backend/src/modules/orders/orderService.ts`
+- `QCOM/backend/src/modules/orders/orderTypes.ts`
+- `QCOM/backend/src/modules/pricing/cartService.ts`
+- `QCOM/backend/src/modules/pricing/pricingEngine.ts`
+- `QCOM/backend/src/modules/pricing/pricingTypes.ts`
+- `QCOM/backend/src/routes/cartRoutes.ts`
+- `QCOM/backend/src/routes/customerRoutes.ts`
 - `QCOM/backend/src/routes/orderRoutes.ts`
-- `QCOM/backend/tests/migrations.test.ts`
+- `QCOM/backend/src/routes/pricingRoutes.ts`
 - `QCOM/backend/tests/integration/real-services.test.ts`
+- `QCOM/backend/tests/migrations.test.ts`
 - `QCOM/backend/tests/run-all-tests.ts`
 
 ### Updated Documentation Files (Strictly within `QCOM/backend/`)
@@ -361,7 +378,11 @@ Every geographic creation, field update, capacity change, lifecycle status trans
 ## Z. Git Commits, CI Run IDs & Final Gate Outcome
 
 - **GitHub Repository:** `https://github.com/theRawHawn/Q-Com-Backend.git` (`main`)
-- **Commit & GitHub Actions CI Tracking:** *(Pending final push & CI completion — exact SHAs and Run IDs will be populated immediately upon green CI verification).*
+- **Commit History for Sprint 16.5:**
+  - `c5fa5c03e5e367e340527b875a84d475d7d9365c` — Initial Sprint 16.5 architecture, docs reconciliation, runbook 14 & report (`Run 47045610939` failed on `ws` advisory & PG `42P08`).
+  - `6f6a9546cc74d31b6bd07784b0d5c92218deddc9` — Resolved PG16 `42P08` status transition typing & upgraded `ws ^8.23.1` (`Run 47046069931` — Job 1 **PASSED** `144046031115`; Job 2 uncovered compose Unix socket initdb race).
+  - `e5ff21dbc2b9366e9769e8949ef52efbf6a95301` — Fixed TCP `pg_isready -h 127.0.0.1` compose readiness (`Run 47046395711` — Job 1 **PASSED** `144047112755`; Job 2 caught 90 km benchmark store distance limit).
+  - `2b267540d69615e254c9354b195e7ae9c02ac94e` — Configured 220-polygon benchmark store distance ceiling & full PostGIS version logging (**CI Run `47046682399` — ALL JOBS PASSED**: Job 1 `144048099114` `success`, Job 2 `144048099454` `success`).
 
 ### Final Gate Outcome (Sprint 16.5 — Section 23)
-**A — APPROVED FOR STAGING** *(contingent on green GitHub Actions CI confirmation on Commit 1 & Commit 2; production cutover remains blocked until managed cloud DB/PostGIS/PITR, HA Redis, external alert sink, PSP, Legal/DPO/CA sign-offs, and Founder Launch Geography approval are completed).*
+**A — APPROVED FOR STAGING** *(both GitHub Actions CI workflows — `All 65 Test Suites & Infrastructure Verification` & `Real-Services Integration Harness (PG 16 & Redis 7.0.15)` — passed completely on `2b267540d69615e254c9354b195e7ae9c02ac94e`; production cutover remains blocked until managed cloud PostgreSQL/PostGIS/PITR, HA Redis, external alert sink, PSP, Legal/DPO/CA sign-offs, and Founder Launch Geography approval are completed).*
