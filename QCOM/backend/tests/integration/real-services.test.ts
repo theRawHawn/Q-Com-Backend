@@ -3122,7 +3122,7 @@ async function runSprint16_5PostgisChecks(ctx: {
   // 1. Verify PostGIS version, spatial columns, GiST indexes, CHECK constraints & immutability triggers
   const postgisVer = await freshPool.query<{ full_ver: string }>(`SELECT PostGIS_Full_Version() AS full_ver`);
   assert.ok(postgisVer.rows[0]?.full_ver, 'PostGIS must be installed in real PostgreSQL 16 container');
-  console.log(`[PG16-16.5] PostGIS Verified: ${postgisVer.rows[0].full_ver.split('"')[0].trim()}`);
+  console.log(`[PG16-16.5] PostGIS Verified: ${postgisVer.rows[0].full_ver.trim()}`);
 
   const geoPasswords = {
     migratorPassword: `GeoMig_${crypto.randomBytes(8).toString('hex')}`,
@@ -3481,8 +3481,8 @@ async function runSprint16_5PostgisChecks(ctx: {
       );
       await benchClient.query(`UPDATE delivery_areas SET active_boundary_version_id = $1 WHERE id = $2`, [bvRes.rows[0].id, daId]);
       await benchClient.query(
-        `INSERT INTO store_delivery_area_assignments (delivery_area_id, merchant_id, priority_rank, status)
-         VALUES ($1, $2, 1, 'ACTIVE')`,
+        `INSERT INTO store_delivery_area_assignments (delivery_area_id, merchant_id, priority_rank, max_delivery_distance_meters, status)
+         VALUES ($1, $2, 1, 250000, 'ACTIVE')`,
         [daId, merchantAId]
       );
     }
@@ -3534,7 +3534,11 @@ async function runSprint16_5PostgisChecks(ctx: {
         bypassCache: true,
       });
       const elapsed = performance.now() - t0;
-      assert.equal(chk.serviceable, true);
+      assert.equal(
+        chk.serviceable,
+        true,
+        `Expected PG16-BENCH point (${pt.lat}, ${pt.lng}) serviceable, got ${chk.reasonCode}: ${chk.message}`
+      );
       latenciesMs.push(elapsed);
     });
     await Promise.all(batch);
