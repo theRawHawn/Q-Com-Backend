@@ -176,7 +176,7 @@ jobs:
 
       - name: Verify exact Redis 7.0.15 & PostgreSQL 16 versions
         run: |
-          docker compose -f QCOM/backend/docker-compose.integration.yml exec -T postgres psql -U qcom_it_admin -d postgres -tAc "SELECT version();"
+          docker compose -f QCOM/backend/docker-compose.integration.yml exec -T postgres psql -h 127.0.0.1 -U qcom_it_admin -d postgres -tAc "SELECT version();"
           docker compose -f QCOM/backend/docker-compose.integration.yml exec -T redis sh -c 'REDISCLI_AUTH="$QCOM_IT_REDIS_PASSWORD" redis-cli INFO server | grep "^redis_version:"'
 
       - name: Run real-services integration suite
