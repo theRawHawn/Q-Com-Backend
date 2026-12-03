@@ -10,6 +10,10 @@ import {
 } from './customerTypes.js';
 import { recordAuditEvent } from '../audit/auditService.js';
 import { realtimeGateway } from '../realtime/websocketServer.js';
+import { geoAdminService } from '../geo/geoAdminService.js';
+import { GeoError, ServiceabilityCheckResult } from '../geo/geoTypes.js';
+import { assertValidCoordinatePair } from '../geo/polygonValidator.js';
+import { serviceabilityService } from '../geo/serviceabilityService.js';
 
 const ALL_CONSENT_PURPOSES: PrivacyConsentPurpose[] = [
   'ORDER_FULFILLMENT',
@@ -673,6 +677,311 @@ export class CustomerService {
     }
 
     return outcome;
+  }
+
+  private mapAddressRow(a: any): SavedAddressRecord {
+    return {
+      id: a.id,
+      userId: a.user_id,
+      address: a.address,
+      landmark: a.landmark || undefined,
+      floorUnit: a.floor_unit || undefined,
+      gateCode: a.gate_code || undefined,
+      siteContactName: a.site_contact_name,
+      sitePhone: a.site_phone,
+      tradeType: a.trade_type || undefined,
+      jobTag: a.job_tag || undefined,
+      latitude: Number(a.latitude),
+      longitude: Number(a.longitude),
+      accessibleEntranceLatitude:
+        a.accessible_entrance_latitude != null ? Number(a.accessible_entrance_latitude) : undefined,
+      accessibleEntranceLongitude:
+        a.accessible_entrance_longitude != null ? Number(a.accessible_entrance_longitude) : undefined,
+      dropoffInstructions: a.dropoff_instructions || undefined,
+      resolvedCityId: a.resolved_city_id || undefined,
+      resolvedZoneId: a.resolved_zone_id || undefined,
+      resolvedDeliveryAreaId: a.resolved_delivery_area_id || undefined,
+      resolvedBoundaryVersionId: a.resolved_boundary_version_id || undefined,
+      serviceabilityStatus: a.serviceability_status || 'UNVERIFIED',
+      serviceabilityCheckedAt: a.serviceability_checked_at
+        ? new Date(a.serviceability_checked_at).toISOString()
+        : undefined,
+      isDefault: Boolean(a.is_default),
+      createdAt: a.created_at instanceof Date ? a.created_at.toISOString() : String(a.created_at),
+    };
+  }
+
+  public async listSavedAddresses(userId: string): Promise<SavedAddressRecord[]> {
+    const pool = getPool();
+    const res = await pool.query(
+      `SELECT * FROM saved_addresses WHERE user_id = $1 ORDER BY is_default DESC, created_at DESC`,
+      [userId]
+    );
+    return res.rows.map((r) => this.mapAddressRow(r));
+  }
+
+  public async createSavedAddress(
+    userId: string,
+    input: {
+      address: string;
+      landmark?: string;
+      floorUnit?: string;
+      gateCode?: string;
+      siteContactName?: string;
+      sitePhone?: string;
+      tradeType?: string;
+      jobTag?: string;
+      latitude: number;
+      longitude: number;
+      stateCode?: string;
+      isDefault?: boolean;
+      allowUnserviceableSave?: boolean;
+    }
+  ): Promise<{ savedAddress: SavedAddressRecord; serviceability: ServiceabilityCheckResult | null }> {
+    const addressText = String(input.address || '').trim();
+    if (!addressText) {
+      throw new GeoError('MISSING_ADDRESS', 'address is required.', 400);
+    }
+    const { lat, lng } = assertValidCoordinatePair(input.latitude, input.longitude);
+
+    const geoActive = await geoAdminService.isGeographyEnforcementActive();
+    let svcResult: ServiceabilityCheckResult | null = null;
+    if (geoActive) {
+      svcResult = await serviceabilityService.checkServiceability({
+        latitude: lat,
+        longitude: lng,
+        userId,
+        bypassCache: true,
+      });
+      if (!svcResult.serviceable && !input.allowUnserviceableSave) {
+        throw new GeoError(svcResult.reasonCode, svcResult.message, 422, svcResult.reasonCode);
+      }
+    }
+
+    const row = await transaction(async (client) => {
+      if (input.isDefault) {
+        await client.query(`UPDATE saved_addresses SET is_default = FALSE WHERE user_id = $1`, [userId]);
+      }
+      const res = await client.query(
+        `INSERT INTO saved_addresses (
+           user_id, address, landmark, floor_unit, gate_code,
+           site_contact_name, site_phone, trade_type, job_tag,
+           latitude, longitude, state_code, is_default,
+           resolved_city_id, resolved_zone_id, resolved_delivery_area_id, resolved_boundary_version_id,
+           serviceability_status, serviceability_checked_at
+         ) VALUES (
+           $1, $2, $3, $4, $5,
+           COALESCE($6, (SELECT COALESCE(name, 'Customer') FROM users WHERE id = $1)),
+           COALESCE($7, (SELECT COALESCE(phone, '') FROM users WHERE id = $1)),
+           $8, $9,
+           $10, $11, COALESCE($12, '29'), $13,
+           $14, $15, $16, $17,
+           $18, $19
+         )
+         RETURNING *`,
+        [
+          userId,
+          addressText,
+          input.landmark || null,
+          input.floorUnit || null,
+          input.gateCode || null,
+          input.siteContactName || null,
+          input.sitePhone || null,
+          input.tradeType || null,
+          input.jobTag || null,
+          lat,
+          lng,
+          input.stateCode || null,
+          Boolean(input.isDefault),
+          svcResult?.city?.id || null,
+          svcResult?.operationalZone?.id || null,
+          svcResult?.deliveryArea?.id || null,
+          svcResult?.deliveryArea?.boundaryVersionId || null,
+          svcResult ? svcResult.reasonCode : 'UNVERIFIED',
+          svcResult ? new Date() : null,
+        ]
+      );
+      return res.rows[0];
+    });
+
+    return {
+      savedAddress: this.mapAddressRow(row),
+      serviceability: svcResult,
+    };
+  }
+
+  public async updateSavedAddress(
+    userId: string,
+    addressId: string,
+    updates: {
+      address?: string;
+      landmark?: string;
+      floorUnit?: string;
+      gateCode?: string;
+      siteContactName?: string;
+      sitePhone?: string;
+      latitude?: number;
+      longitude?: number;
+      isDefault?: boolean;
+      allowUnserviceableSave?: boolean;
+    }
+  ): Promise<{ savedAddress: SavedAddressRecord; serviceability: ServiceabilityCheckResult | null }> {
+    const pool = getPool();
+    const existingRes = await pool.query(`SELECT * FROM saved_addresses WHERE id = $1`, [addressId]);
+    if (existingRes.rows.length === 0) {
+      throw new GeoError('ADDRESS_NOT_FOUND', 'Saved address not found.', 404);
+    }
+    const existing = existingRes.rows[0];
+    if (existing.user_id !== userId) {
+      throw new GeoError('ADDRESS_ACCESS_DENIED', 'Access forbidden: Address belongs to another customer.', 403);
+    }
+
+    const nextLat = updates.latitude !== undefined ? updates.latitude : Number(existing.latitude);
+    const nextLng = updates.longitude !== undefined ? updates.longitude : Number(existing.longitude);
+    const { lat, lng } = assertValidCoordinatePair(nextLat, nextLng);
+
+    const geoActive = await geoAdminService.isGeographyEnforcementActive();
+    let svcResult: ServiceabilityCheckResult | null = null;
+    if (geoActive) {
+      svcResult = await serviceabilityService.checkServiceability({
+        latitude: lat,
+        longitude: lng,
+        userId,
+        bypassCache: true,
+      });
+      if (!svcResult.serviceable && !updates.allowUnserviceableSave) {
+        throw new GeoError(svcResult.reasonCode, svcResult.message, 422, svcResult.reasonCode);
+      }
+    }
+
+    const updated = await transaction(async (client) => {
+      if (updates.isDefault) {
+        await client.query(`UPDATE saved_addresses SET is_default = FALSE WHERE user_id = $1`, [userId]);
+      }
+      const res = await client.query(
+        `UPDATE saved_addresses
+            SET address = COALESCE($3, address),
+                landmark = COALESCE($4, landmark),
+                floor_unit = COALESCE($5, floor_unit),
+                gate_code = COALESCE($6, gate_code),
+                site_contact_name = COALESCE($7, site_contact_name),
+                site_phone = COALESCE($8, site_phone),
+                latitude = $9,
+                longitude = $10,
+                is_default = COALESCE($11, is_default),
+                resolved_city_id = $12,
+                resolved_zone_id = $13,
+                resolved_delivery_area_id = $14,
+                resolved_boundary_version_id = $15,
+                serviceability_status = $16,
+                serviceability_checked_at = $17,
+                updated_at = NOW()
+          WHERE id = $1 AND user_id = $2
+          RETURNING *`,
+        [
+          addressId,
+          userId,
+          updates.address !== undefined ? String(updates.address).trim() : null,
+          updates.landmark ?? null,
+          updates.floorUnit ?? null,
+          updates.gateCode ?? null,
+          updates.siteContactName ?? null,
+          updates.sitePhone ?? null,
+          lat,
+          lng,
+          updates.isDefault ?? null,
+          svcResult?.city?.id || existing.resolved_city_id || null,
+          svcResult?.operationalZone?.id || existing.resolved_zone_id || null,
+          svcResult?.deliveryArea?.id || existing.resolved_delivery_area_id || null,
+          svcResult?.deliveryArea?.boundaryVersionId || existing.resolved_boundary_version_id || null,
+          svcResult ? svcResult.reasonCode : existing.serviceability_status || 'UNVERIFIED',
+          svcResult ? new Date() : existing.serviceability_checked_at || null,
+        ]
+      );
+      return res.rows[0];
+    });
+
+    return {
+      savedAddress: this.mapAddressRow(updated),
+      serviceability: svcResult,
+    };
+  }
+
+  public async selectSavedAddress(
+    userId: string,
+    addressId: string
+  ): Promise<{ savedAddress: SavedAddressRecord; serviceability: ServiceabilityCheckResult | null }> {
+    const pool = getPool();
+    const existingRes = await pool.query(`SELECT * FROM saved_addresses WHERE id = $1`, [addressId]);
+    if (existingRes.rows.length === 0) {
+      throw new GeoError('ADDRESS_NOT_FOUND', 'Saved address not found.', 404);
+    }
+    const existing = existingRes.rows[0];
+    if (existing.user_id !== userId) {
+      throw new GeoError('ADDRESS_ACCESS_DENIED', 'Access forbidden: Address belongs to another customer.', 403);
+    }
+
+    const { lat, lng } = assertValidCoordinatePair(Number(existing.latitude), Number(existing.longitude));
+    const geoActive = await geoAdminService.isGeographyEnforcementActive();
+    let svcResult: ServiceabilityCheckResult | null = null;
+
+    if (geoActive) {
+      svcResult = await serviceabilityService.checkServiceability({
+        latitude: lat,
+        longitude: lng,
+        userId,
+        bypassCache: true,
+      });
+      await pool.query(
+        `UPDATE saved_addresses
+            SET resolved_city_id = $2,
+                resolved_zone_id = $3,
+                resolved_delivery_area_id = $4,
+                resolved_boundary_version_id = $5,
+                serviceability_status = $6,
+                serviceability_checked_at = NOW(),
+                updated_at = NOW()
+          WHERE id = $1`,
+        [
+          addressId,
+          svcResult.city?.id || null,
+          svcResult.operationalZone?.id || null,
+          svcResult.deliveryArea?.id || null,
+          svcResult.deliveryArea?.boundaryVersionId || null,
+          svcResult.reasonCode,
+        ]
+      );
+
+      if (!svcResult.serviceable) {
+        throw new GeoError(svcResult.reasonCode, svcResult.message, 422, svcResult.reasonCode);
+      }
+    }
+
+    const updated = await transaction(async (client) => {
+      await client.query(`UPDATE saved_addresses SET is_default = FALSE WHERE user_id = $1`, [userId]);
+      const res = await client.query(
+        `UPDATE saved_addresses SET is_default = TRUE, updated_at = NOW() WHERE id = $1 AND user_id = $2 RETURNING *`,
+        [addressId, userId]
+      );
+      return res.rows[0];
+    });
+
+    return {
+      savedAddress: this.mapAddressRow(updated),
+      serviceability: svcResult,
+    };
+  }
+
+  public async deleteSavedAddress(userId: string, addressId: string): Promise<void> {
+    const pool = getPool();
+    const existingRes = await pool.query(`SELECT id, user_id FROM saved_addresses WHERE id = $1`, [addressId]);
+    if (existingRes.rows.length === 0) {
+      throw new GeoError('ADDRESS_NOT_FOUND', 'Saved address not found.', 404);
+    }
+    if (existingRes.rows[0].user_id !== userId) {
+      throw new GeoError('ADDRESS_ACCESS_DENIED', 'Access forbidden: Address belongs to another customer.', 403);
+    }
+    await pool.query(`DELETE FROM saved_addresses WHERE id = $1 AND user_id = $2`, [addressId, userId]);
   }
 }
 

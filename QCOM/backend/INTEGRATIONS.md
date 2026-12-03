@@ -4,9 +4,9 @@
 
 ## 1. Primary Infrastructure Integrations
 
-### 1.1 PostgreSQL 16 (Authoritative Database)
+### 1.1 PostgreSQL 16 + PostGIS 3.4 (Authoritative Database & Spatial Engine)
 - **Status:** **REAL INTEGRATION (ACTIVE)**
-- **Role:** Authoritative ACID storage for financial ledgers, catalog, inventory, orders, auth sessions, and idempotency records.
+- **Role:** Authoritative ACID storage for financial ledgers, catalog, inventory, orders, auth sessions, idempotency records, and GiST-indexed WGS84 (`SRID 4326`) PostGIS geofence boundaries (`ST_Covers`, `ST_Intersects`, `ST_Touches`, `ST_Distance`). Fails closed with `503 POSTGIS_UNAVAILABLE` if `postgis` is missing on PostgreSQL (no silent TS fallback in production/staging).
 - **Connection Management & TLS:** `pg.Pool` defaults to 10 maximum clients per process, a 30,000ms idle timeout, and a 5,000ms connection-acquisition timeout. Non-local production/staging connections enforce SSL/TLS (`DATABASE_SSL_MODE=verify-full`, `DATABASE_SSL_REJECT_UNAUTHORIZED=true`, optional `DATABASE_CA_CERT`). Configure `DATABASE_MAX_POOL_SIZE` against the total deployment connection budget; all in-process workers share this pool.
 
 ### 1.2 Redis 7.0.15 (Caching, Rate Limiting & Pub/Sub)

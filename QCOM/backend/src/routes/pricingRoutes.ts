@@ -13,6 +13,9 @@ import { pricingEngine, PricingEngineError } from '../modules/pricing/pricingEng
 import { taxEngine, TaxEngineError } from '../modules/pricing/taxEngine.js';
 import { CouponPromotionError, couponPromotionService } from '../modules/pricing/couponPromotionService.js';
 import { recordAuditEvent } from '../modules/audit/auditService.js';
+import { geoAdminService } from '../modules/geo/geoAdminService.js';
+import { GeoError } from '../modules/geo/geoTypes.js';
+import { serviceabilityService } from '../modules/geo/serviceabilityService.js';
 
 export const pricingRouter = Router();
 
@@ -242,10 +245,54 @@ const handleCheckoutCalculation = async (req: Request, res: Response): Promise<v
   } = req.body;
 
   try {
-    // Resolve merchantId automatically if not passed in guest or single-cart checkout
+    const rawCoords = customerLocation || deliveryCoordinates || delivery_coordinates;
+    let effectiveLoc: { latitude: number; longitude: number } | undefined;
+    if (rawCoords !== undefined) {
+      if (!rawCoords || typeof rawCoords !== 'object') {
+        throw new GeoError('INVALID_LOCATION', 'Invalid delivery coordinate object.', 400, 'INVALID_LOCATION');
+      }
+      const rLat = rawCoords.latitude ?? rawCoords.lat;
+      const rLng = rawCoords.longitude ?? rawCoords.lng;
+      if (typeof rLat !== 'number' || typeof rLng !== 'number' || !Number.isFinite(rLat) || !Number.isFinite(rLng)) {
+        throw new GeoError(
+          'INVALID_LOCATION',
+          'Valid finite numeric latitude and longitude are required.',
+          400,
+          'INVALID_LOCATION'
+        );
+      }
+      effectiveLoc = { latitude: rLat, longitude: rLng };
+    }
+
+    const normalizedItems = Array.isArray(items)
+      ? items.map((i: any) => ({
+          productId: String(i.productId || i.id || ''),
+          quantity: Number(i.quantity || 1),
+        }))
+      : [];
+
+    // Resolve merchantId automatically when omitted
     let effectiveMerchantId = merchantId;
-    if (!effectiveMerchantId && Array.isArray(items) && items.length > 0) {
-      const firstPid = items[0]?.productId || items[0]?.id;
+    const geoActive = await geoAdminService.isGeographyEnforcementActive(pool);
+    if (!effectiveMerchantId && geoActive && effectiveLoc) {
+      const svc = await serviceabilityService.checkServiceability(
+        {
+          latitude: effectiveLoc.latitude,
+          longitude: effectiveLoc.longitude,
+          items: normalizedItems,
+          userId: req.auth?.userId,
+          bypassCache: true,
+        },
+        pool
+      );
+      if (!svc.serviceable || !svc.selectedStore) {
+        throw new GeoError(svc.reasonCode, svc.message, 422, svc.reasonCode);
+      }
+      effectiveMerchantId = svc.selectedStore.merchantId;
+    }
+
+    if (!effectiveMerchantId && normalizedItems.length > 0) {
+      const firstPid = normalizedItems[0]?.productId;
       if (firstPid) {
         const itemMerchantRes = await pool.query(
           `SELECT merchant_id FROM store_inventory WHERE product_id = $1 LIMIT 1`,
@@ -265,21 +312,10 @@ const handleCheckoutCalculation = async (req: Request, res: Response): Promise<v
       }
     }
 
-    const rawCoords = customerLocation || deliveryCoordinates || delivery_coordinates;
-    const effectiveLoc = rawCoords ? {
-      latitude: rawCoords.latitude ?? rawCoords.lat ?? 12.9352,
-      longitude: rawCoords.longitude ?? rawCoords.lng ?? 77.6245,
-    } : undefined;
-
     const quote = await pricingEngine.calculate({
       merchantId: effectiveMerchantId,
       storeId,
-      items: Array.isArray(items)
-        ? items.map((i: any) => ({
-            productId: String(i.productId || i.id || ''),
-            quantity: Number(i.quantity || 1),
-          }))
-        : [],
+      items: normalizedItems,
       placeOfSupplyStateCode: placeOfSupplyStateCode || undefined,
       deliveryAddressId: deliveryAddressId ? String(deliveryAddressId) : undefined,
       customerGstin,
@@ -346,6 +382,17 @@ const handleCheckoutCalculation = async (req: Request, res: Response): Promise<v
         error: 'DATABASE_UNAVAILABLE',
         message: 'PostgreSQL database is currently unavailable. Please retry using the same Idempotency-Key.',
         retryAfterSeconds: 3,
+        requestId,
+      });
+      return;
+    }
+
+    if (err instanceof GeoError) {
+      res.status(err.statusCode).json({
+        success: false,
+        error: err.code,
+        ...(err.reasonCode ? { reasonCode: err.reasonCode } : {}),
+        message: err.message,
         requestId,
       });
       return;
@@ -1053,6 +1100,17 @@ pricingRouter.post('/coupons/validate', optionalAuthenticate, couponValidationRa
       requestId,
     });
   } catch (err: any) {
+    if (err instanceof GeoError) {
+      res.status(err.statusCode).json({
+        success: false,
+        valid: false,
+        error: err.code,
+        ...(err.reasonCode ? { reasonCode: err.reasonCode } : {}),
+        message: err.message,
+        requestId,
+      });
+      return;
+    }
     if (err instanceof PricingEngineError || err instanceof TaxEngineError || err instanceof CouponPromotionError) {
       res.status(err.statusCode).json({
         success: false,

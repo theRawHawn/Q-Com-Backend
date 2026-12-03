@@ -1,7 +1,7 @@
 # QCOM Platform — Production Deployment, Database Isolation & Recovery Guide (DEPLOYMENT)
 
 **Target Runtime:** Node.js v22 LTS Containerized Monolith (`QCOM/backend/Dockerfile`, `dist/src/server.js`)  
-**PostgreSQL:** PostgreSQL 16+ (Least-Privilege Role Separation & `DATABASE_SSL_MODE=verify-full` Enforced)  
+**PostgreSQL:** PostgreSQL 16+ + PostGIS (`>= 3.4`, Least-Privilege Role Separation & `DATABASE_SSL_MODE=verify-full` Enforced)  
 **Redis:** Managed Redis HA Cluster `>= 7.0.15` (`rediss://`, `REDIS_TLS_REJECT_UNAUTHORIZED=true`)  
 **Payment Gateway Posture:** Gateway-Neutral (`PAYMENT_MODE=none` until Founder/Legal/Security gateway onboarding; optional `COD_ONLY_MODE=true` for COD-only rollout)
 
@@ -13,7 +13,7 @@ Production **MUST NOT** run API traffic under a database owner, migrator, or sup
 
 | Variable | Role | Privileges | Usage |
 | :--- | :--- | :--- | :--- |
-| `DATABASE_URL` | `qcom_app_runtime` (`NOSUPERUSER`) | DML (`SELECT`, `INSERT`, `UPDATE`, controlled `DELETE` excluding `general_ledger_entries`, `ledger_journal_batches`, `seller_ledgers`, `rider_ledgers`, `orders`, `invoices`, `credit_notes`, `audit_logs`); **no DDL**; denied `qcom_internal` & `schema_migrations` | Application HTTP/WS server & background workers |
+| `DATABASE_URL` | `qcom_app_runtime` (`NOSUPERUSER`) | DML (`SELECT`, `INSERT`, `UPDATE`, controlled `DELETE` excluding `general_ledger_entries`, `ledger_journal_batches`, `seller_ledgers`, `rider_ledgers`, `geographic_boundary_versions` [`UPDATE`/`DELETE`/`TRUNCATE` blocked], `geographic_audit_events` [`UPDATE`/`DELETE`/`TRUNCATE` blocked], `orders`, `invoices`, `credit_notes`, `audit_logs`, `cities`, `operational_zones`, `delivery_areas`, `store_delivery_area_assignments`); **no DDL**; denied `qcom_internal` & `schema_migrations` | Application HTTP/WS server & background workers |
 | `DATABASE_MIGRATION_URL` | `qcom_migrator` (`NOSUPERUSER`, schema/table owner) | Full DDL on `public` & `qcom_internal` (`CREATE`, `ALTER`, `DROP`, `migrate.ts`) | Out-of-band CI/CD release job **only** (`scripts/migrate.ts`) |
 | `DATABASE_REPORTING_URL` | `qcom_readonly` (`NOSUPERUSER`) | `SELECT` on operational/financial reporting views/tables; denied `auth_sessions`, `refresh_tokens`, `otp_challenges`, `webhook_events`, sensitive `users` credential columns, and `qcom_internal` | Read-only reconciliation queries (`getReportingPool()`) & BI/analytics |
 
@@ -65,17 +65,18 @@ Production **MUST NOT** run API traffic under a database owner, migrator, or sup
 
 - Authenticated Admin endpoints: `GET /api/v1/admin/observability/metrics`, `GET /api/v1/admin/observability/alerts` (`?dispatch=true`), `GET /api/v1/admin/observability/alerts/history`, and `GET /api/v1/admin/observability/readiness`.
 - Triggered alerts persist to PostgreSQL `operational_alert_events` (`Migration 034`) with anti-storm cooldown (`ALERT_COOLDOWN_SECONDS`, default `300`s). External delivery remains honestly reported as `UNCONFIGURED` until `ALERT_WEBHOOK_URL` (`https://` required in prod) + `ALERT_WEBHOOK_SECRET` (>= 16 chars) are provisioned (`HMAC-SHA256` signed via `X-QCOM-Alert-Signature`).
-- Follow runbooks `QCOM/backend/runbooks/01-postgresql-outage.md` through `13-cloud-staging-and-load-soak-testing.md` for triage, backup/PITR recovery, alerting SLA escalation, key rotation (`JWT_ACCESS_SECRET_PREVIOUS` zero-downtime overlap), DPDP compliance operations, and staging load/soak execution (`npm --prefix QCOM/backend run load:staging`).
+- Follow runbooks `QCOM/backend/runbooks/01-postgresql-outage.md` through `14-geographic-serviceability-activation.md` for triage, backup/PITR recovery, alerting SLA escalation, key rotation (`JWT_ACCESS_SECRET_PREVIOUS` zero-downtime overlap), DPDP compliance operations, staging load/soak execution (`npm --prefix QCOM/backend run load:staging`), and controlled geo zone activation/emergency suspension.
 
 ---
 
 ## 6. Rollback & Pre-Cutover Production Readiness Checklist
 
-- Before rolling back application code, confirm whether any forward migration altered schema destructively (QCOM migrations `001–034` are strictly additive/forward-only). Restore from the pre-migration snapshot/PITR timestamp (`Runbook 08` / `Runbook 12`) if schema rollback is required.
+- Before rolling back application code, confirm whether any forward migration altered schema destructively (QCOM migrations `001–035` are strictly additive/forward-only). Restore from the pre-migration snapshot/PITR timestamp (`Runbook 08` / `Runbook 12`) if schema rollback is required.
 - Live production cutover prerequisites (current status: **STAGING ONLY until satisfied**):
-  1. Managed PostgreSQL 16 Multi-AZ with `NOSUPERUSER` separated roles (`qcom_migrator`, `qcom_app_runtime`, `qcom_readonly`), `DATABASE_SSL_REJECT_UNAUTHORIZED=true`, automated daily snapshots, and off-region encrypted WAL PITR.
+  1. Managed PostgreSQL 16 Multi-AZ with PostGIS (`>= 3.4`), `NOSUPERUSER` separated roles (`qcom_migrator`, `qcom_app_runtime`, `qcom_readonly`), `DATABASE_SSL_REJECT_UNAUTHORIZED=true`, automated daily snapshots, and off-region encrypted WAL PITR.
   2. Managed Redis HA Cluster (`>= 7.0.15`) over `rediss://` with auth enabled.
   3. External alert sink provisioned (`ALERT_WEBHOOK_URL` + `ALERT_WEBHOOK_SECRET`) + on-call paging verified live.
   4. Legal/DPO sign-off on DPDP privacy notice copy, grievance officer workflow, and retention policy.
   5. Tax Counsel / Chartered Accountant sign-off on HSN/SAC catalog audit, Section 34 credit notes, promotional subsidy accounting, and IRP e-invoicing threshold readiness.
   6. Founder PSP selection & legal/KYC onboarding (`PAYMENT_MODE=none` stays fail-closed until onboarded).
+  7. Founder & Operations sign-off on commercial launch geography boundaries and `Runbook 14` dry-run verification (zero pilot polygons pre-seeded).

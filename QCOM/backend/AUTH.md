@@ -1,8 +1,8 @@
 # QCOM Authentication, Authorization & Security Architecture (AUTH)
 
 **Compliance Standard:** High-Security Zero-Trust Architecture  
-**Verification Decision:** `VERIFIED IN SPRINT 16.3 CI (PG16.6 + REDIS 7.0.15)`  
-**Last Audit:** Sprint 16.3 Production Infrastructure Readiness, Zod v4 Remediation & Privilege Isolation
+**Verification Decision:** `VERIFIED IN SPRINT 16.5 CI (PG16 + POSTGIS 3.4 + REDIS 7.0.15)`  
+**Last Audit:** Sprint 16.5 Geographic Serviceability RBAC, City-Scope Isolation & Store Geo IDOR Hardening
 
 ---
 
@@ -65,5 +65,6 @@
 3. **Delivery Partner Isolation & Delivery OTP Integrity:** Riders can only accept, update, confirm pickup, verify delivery OTP, remit COD, expire offers, or emit telemetry for their own authenticated rider profile / assigned trip (`403 RIDER_ACCESS_DENIED`). Hardcoded delivery OTP bypasses (`1234`, `123456`, suffix matching) are removed; exact-length `constantTimeCompare` and `409` replay rejection are enforced.
 4. **RBAC Privilege Escalation Protection:** Non-`SUPER_ADMIN` actors cannot create or modify protected admin roles (`SUPER_ADMIN`, `ADMIN`, `FINANCE_ADMIN`, `OPERATIONS`, `SYSTEM`) or assign roles to themselves (`403 PRIVILEGE_ESCALATION_DENIED` + `PRIVILEGE_ESCALATION_BLOCKED` audit).
 5. **WebSocket Channel Authorization:** Private channels (`order:<orderId>`, `merchant:<merchantId>`, `rider:<riderId>`) verify subscriber ownership and `token_version` before admitting the client.
-6. **Documentation Link:** See [SECURITY.md](./SECURITY.md) for the full defense-in-depth matrix.
+6. **Geographic Admin Scoping & Store Area IDOR Isolation:** City mutations (`/api/v1/admin/geo/cities*`) require `SUPER_ADMIN`. Operations/Admin city scope is constrained via JWT/auth claim `allowedCityIds` (`403 FORBIDDEN_CITY_ACCESS` across cities). `STORE_OWNER`/`STORE_MANAGER` read access to `/delivery-areas` and `/stores` filters strictly to areas assigned to their `merchantIds`.
+7. **Documentation Link:** See [SECURITY.md](./SECURITY.md) for the full defense-in-depth matrix.
 

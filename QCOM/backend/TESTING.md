@@ -1,14 +1,14 @@
 # QCOM Automated Testing Architecture & Suite Guide (TESTING)
 
 **Test Framework:** Node.js Native Test Runner / `tsx` Execution  
-**Current Test Coverage:** 64 Comprehensive Test Suites + Real PostgreSQL 16 / Redis 7.0.15 Integration Harness + Container Verification  
-**Required Real Services:** PostgreSQL 16 (`16.x`) & Redis **7.0.15** (`redis:7.0.15-alpine`)  
+**Current Test Coverage:** 65 Comprehensive Test Suites + Real PostgreSQL 16 (PostGIS 3.4) / Redis 7.0.15 Integration Harness + Container Verification  
+**Required Real Services:** PostgreSQL 16 + PostGIS (`>= 3.4`, `postgis/postgis:16-3.4-alpine`) & Redis **7.0.15** (`redis:7.0.15-alpine`)  
 
 ---
 
 ## 1. Preflight Service & Version Requirements
 
-Integration tests execute against real PostgreSQL 16 and Redis **7.0.15** (`FORCE_REDIS=1`)—no in-memory SQL or Redis mocks are substituted for integration suites.
+Integration tests execute against real PostgreSQL 16 with PostGIS 3.4 and Redis **7.0.15** (`FORCE_REDIS=1`)—no in-memory SQL, mocked PostGIS, or Redis mocks are substituted for real-service integration suites.
 
 Before running `tests/run-all-tests.ts`, a mandatory preflight check (`verifyRedisExactVersion()` in `scripts/verify-redis-version.ts`) runs `INFO server` against `REDIS_URL` and asserts exact `redis_version:7.0.15`:
 - If Redis is unreachable or reports any version other than `7.0.15` (or if `EXPECTED_REDIS_VERSION` conflicts with `7.0.15`), the test runner aborts immediately with exit code `1` and displays expected (`7.0.15`), actual version, and remediation commands.
@@ -63,7 +63,7 @@ Before running `tests/run-all-tests.ts`, a mandatory preflight check (`verifyRed
 
 ---
 
-## 3. Test Battery Organization & Suite Matrix (64 Suites)
+## 3. Test Battery Organization & Suite Matrix (65 Suites)
 
 | Milestone / Sprint | Suite File | Scope Covered |
 | :--- | :--- | :--- |
@@ -92,13 +92,14 @@ Before running `tests/run-all-tests.ts`, a mandatory preflight check (`verifyRed
 | **Production Security, Privilege Isolation & Resilience** | `sprint16-2-production-security-and-resilience.test.ts` | Zero-downtime JWT previous-secret overlap, fail-closed `DATABASE_URL !== DATABASE_MIGRATION_URL`, Redis/URL/audit scrubbing, idempotent outbox consumers & worker jitter backoff, `/ready` `503 DRAINING` & prod redaction, admin observability metrics/alerts RBAC, DPDP consents/data-export/erasure & active-liability blocks |
 | **Production Infrastructure Readiness & Alerting** | `sprint16-3-production-readiness-and-alerting.test.ts` | Zod v4 validation, strict boolean `DATABASE_SSL_REJECT_UNAUTHORIZED`/`EINVOICING_ENABLED`, Phase E prod config checks & `provision-db-roles` prod guard, HSTS & `Permissions-Policy`, all 21 alert conditions, durable `operational_alert_events`, HMAC-SHA256 webhook sink & cooldown suppression, admin alert history/readiness RBAC, concurrent `Idempotency-Key` & worker heartbeat recovery |
 | **Cloud Staging, Container, Alerting & DR Verification** | `sprint16-4-cloud-staging-dr-verification.test.ts` | `Dockerfile`/`.dockerignore`/`tsconfig.build.json`/standalone `ioredis` & compiled migrator paths, `DEPLOYMENT_STAGE` cross-resource isolation, DB `DATABASE_SSL_MODE` & Redis `rediss://` TLS CA/validation helpers, secret scrubbing (`redactSensitiveText`), all 12 webhook delivery failure/HMAC/retry/cooldown/recovery scenarios, `COD_ONLY_MODE`, and load/soak smoke tests |
+| **Geographic Serviceability, Geofencing & Delivery Zones** | `sprint16-5-geographic-serviceability.test.ts` | WGS84/GeoJSON validation (`Polygon` w/ holes, `MultiPolygon`, self-intersection, `413` size guard, `[lng, lat]` order), RBAC/IDOR/cross-city isolation (`allowedCityIds`), adjacent vs overlapping area rules, inclusive boundary edge coverage, closed operating hours, store inventory/capacity/distance ranking, saved address + cart + quote + order checkout revalidation, anti-TOCTOU `409 SERVICEABILITY_CHANGED_REQUOTE_REQUIRED`, `v1` order snapshot immutability, concurrent capacity/optimistic-lock races, zero-mutation failures, and rate limiting (`429`) |
 
 ---
 
 ## 4. Test Isolation & Database Fixtures
 
-- Test suites execute against real PostgreSQL 16 (`qcom_test` or isolated schemas/databases) and real Redis **7.0.15**.
-- Migrations `001`–`034` are applied in order using PostgreSQL advisory locks (`pg_advisory_lock`).
+- Test suites execute against real PostgreSQL 16 + PostGIS (`qcom_test` or isolated schemas/databases) and real Redis **7.0.15**.
+- Migrations `001`–`035` are applied in order using PostgreSQL advisory locks (`pg_advisory_lock`).
 - Fixtures and initial seeds (`runSeeds()`) establish baseline roles, permissions, chart of accounts, statutory tax rules, and test merchants (including `EMP-001` with non-production Scrypt seed password `SEED_ADMIN_PASSWORD`).
-- GitHub Actions CI (`.github/workflows/ci.yml`) provisions PostgreSQL 16 and `redis:7.0.15-alpine`, runs `verify-redis-version.ts`, applies migrations `001`–`034`, runs `seed.ts`, enforces `npm --prefix QCOM/backend audit --omit=dev --audit-level=high`, executes all 64 backend test suites (`run-all-tests.ts`), compiles `dist/` (`build:dist`), builds & inspects the standalone `QCOM/backend/Dockerfile` non-root container (`USER node`, zero devDeps/secrets, verified `app.js` + `ioredis` + `migrator.js` ESM load), executes `npm --prefix QCOM/backend run test:integration:real-services` against isolated containers (`postgres:16.6-alpine` & `redis:7.0.15-alpine`, including PG/Redis credential & timeout failure injections, concurrent duplicate HTTP order race, scarce-inventory concurrency, refund & COD remittance retry idempotency, real `pg_dump`/`pg_restore`, isolated WAL/PITR cutoff via `scripts/pitr-verify.ts`, `scripts/capacity-benchmark.ts`, and `scripts/load-and-soak-test.ts` baseline/burst/soak/financial runs), and validates root/backend `tsc --noEmit` & Vite builds.
+- GitHub Actions CI (`.github/workflows/ci.yml`) provisions `postgis/postgis:16-3.4-alpine` and `redis:7.0.15-alpine`, runs `verify-redis-version.ts`, applies migrations `001`–`035`, runs `seed.ts`, enforces `npm --prefix QCOM/backend audit --omit=dev --audit-level=high`, executes all 65 backend test suites (`run-all-tests.ts`), compiles `dist/` (`build:dist`), builds & inspects the standalone `QCOM/backend/Dockerfile` non-root container (`USER node`, zero devDeps/secrets, verified `app.js` + `ioredis` + `migrator.js` ESM load + `>= 35` migrations), executes `npm --prefix QCOM/backend run test:integration:real-services` against isolated containers (`postgis/postgis:16-3.4-alpine` & `redis:7.0.15-alpine`, including PostGIS `ST_Covers`/`ST_Intersects`/`ST_Touches`/`ST_IsValid`, GiST `EXPLAIN ANALYZE`, 220-polygon `p50`/`p95`/`p99` benchmark, `qcom_app_runtime` Geo immutability/delete revocations, Geo concurrency races, PG/Redis credential & timeout failure injections, concurrent duplicate HTTP order race, scarce-inventory concurrency, refund & COD remittance retry idempotency, real `pg_dump`/`pg_restore`, isolated WAL/PITR cutoff via `scripts/pitr-verify.ts`, `scripts/capacity-benchmark.ts`, and `scripts/load-and-soak-test.ts` baseline/burst/soak/financial runs), and validates root/backend `tsc --noEmit` & Vite builds.
 

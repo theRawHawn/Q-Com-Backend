@@ -98,6 +98,13 @@ export interface OrderRecord {
   customerBusinessName?: string;
   placeOfSupplyStateCode: string;
   pricingSnapshot: any;
+  resolvedCityId?: string;
+  resolvedZoneId?: string;
+  resolvedDeliveryAreaId?: string;
+  resolvedBoundaryVersionId?: string;
+  storeId?: string;
+  serviceabilitySnapshot?: any;
+  serviceabilityVerifiedAt?: string;
   cancellationReason?: string;
   placedAt: string;
   estimatedDeliveryAt: string;

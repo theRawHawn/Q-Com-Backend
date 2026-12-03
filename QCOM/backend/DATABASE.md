@@ -1,8 +1,8 @@
 # QCOM Database & Schema Architecture Specification (DATABASE)
 
-**Engine Requirement:** PostgreSQL 16+  
+**Engine Requirement:** PostgreSQL 16+ with PostGIS (`postgis` extension >= 3.4, `postgis/postgis:16-3.4-alpine` for Dev/CI)  
 **Migration Tool:** Custom Idempotent Advisory-Locked Migrator (`scripts/migrate.ts`)  
-**Migrations Applied:** 001 through 034 (Verified & Tested)  
+**Migrations Applied:** 001 through 035 (Verified & Tested)  
 **Least-Privilege Role Architecture:** `qcom_migrator` (DDL owner), `qcom_app_runtime` (DML runtime), `qcom_readonly` (Read-only reporting)  
 
 ---
@@ -45,6 +45,7 @@
 | **032** | `032_sprint16_1_financial_integrity_remediation.sql` | `pricing_calculation_snapshots.converted_at` + `idx_snapshots_order_converted`, `order_settlement_allocations.reversed_platform_subsidy` (`CHECK >= 0`), unique partial index `uq_credit_notes_return_type` (`return_id, credit_note_type`), DB ceiling constraints `chk_coupons_usage_within_limit`, `chk_promotions_usage_within_limit`, and `chk_order_items_refund_qty_bound` |
 | **033** | `033_sprint16_2_operational_resilience.sql` | DPDP columns (`users.deleted_at`, `anonymized_at`, `deletion_reason`), `user_privacy_consents`, `user_privacy_consent_history`, `user_erasure_requests` (`anonymized_fields JSONB`), `idx_outbox_status_next_attempt`, `qcom_internal.security_privilege_canary`, `REVOKE CREATE ON SCHEMA public FROM PUBLIC`, and idempotent least-privilege grants for `qcom_app_runtime`/`qcom_readonly` |
 | **034** | `034_sprint16_3_readiness_alerts_and_privileges.sql` | Durable `operational_alert_events` (`dedupe_key`, cooldown suppression & delivery status), `DELETE`/`TRUNCATE` revocations for `qcom_app_runtime` on `orders`, `invoices`, `credit_notes`, `audit_logs`, `payment_intents`, `refunds`, `cod_collections`, `cod_remittances`, and `operational_alert_events`, `schema_migrations` revocation from `qcom_app_runtime`, `webhook_events` revocation & `users` non-credential column restriction on `qcom_readonly` |
+| **035** | `035_sprint16_5_geographic_serviceability.sql` | Normalized 4-tier geo hierarchy (`cities`, `operational_zones`, `delivery_areas`, `geographic_boundary_versions`, `store_delivery_area_assignments`, `geographic_audit_events`); `saved_addresses`, `carts`, `pricing_calculation_snapshots`, and `orders` geo snapshot bindings (`resolved_city_id`, `resolved_zone_id`, `resolved_delivery_area_id`, `resolved_boundary_version_id`, `serviceability_snapshot`); PostGIS `geom geometry(MultiPolygon, 4326)`, `geog geography(MultiPolygon, 4326)`, `centroid_geog geography(Point, 4326)`, `merchants.geog geography(Point, 4326)`, GiST indexes (`idx_geo_boundary_versions_geom_gist`, `idx_geo_boundary_versions_geog_gist`, `idx_merchants_geog_gist`), `chk_geo_boundary_geom_valid`, `GEO_HISTORY_IMMUTABLE` triggers, and `qcom_app_runtime`/`qcom_readonly` grants (zero real cities/polygons seeded) |
 
 ---
 
@@ -75,4 +76,6 @@
    `user_privacy_consents` and immutable `user_privacy_consent_history` record granular consent opt-in/opt-out transitions (`ORDER_FULFILLMENT`, `PROMOTIONAL_MARKETING`, `ANALYTICS_OPTIMIZATION`), while `user_erasure_requests` audits anonymization runs without violating statutory GST order/invoice/GL retention.
 11. **Operational Alerting Durability Schema (Migration 034):**  
    `operational_alert_events` persists firing/resolved operational alerts keyed by `dedupe_key`, storing `delivery_status` (`UNCONFIGURED` / `DELIVERED` / `SUPPRESSED_COOLDOWN` / `FAILED`), `delivery_attempts`, `suppressed_count`, and cooldown dispatch timestamps (`last_dispatched_at`).
+12. **Geographic Hierarchy, PostGIS Spatial Integrity & Boundary Immutability (Migration 035):**  
+   `cities -> operational_zones -> delivery_areas` enforce referential parent links (`ON DELETE RESTRICT`) and lifecycle states (`DRAFT | ACTIVE | SUSPENDED | INACTIVE`, with zero real pilot zones seeded). `geographic_boundary_versions` stores SRID `4326` (`[longitude, latitude]` GeoJSON ordering) normalized `MultiPolygon` geometries with PostGIS `CHECK (geom IS NULL OR ST_IsValid(geom))`, GiST spatial indexes (`idx_geo_boundary_versions_geom_gist`, `idx_geo_boundary_versions_geog_gist`, `idx_merchants_geog_gist`), and append-only `prevent_geo_history_mutation()` triggers (`GEO_HISTORY_IMMUTABLE`) blocking `UPDATE`/`DELETE` on `geographic_boundary_versions` and `geographic_audit_events`. `qcom_app_runtime` holds `SELECT, INSERT` only on history/audit tables and has `DELETE, TRUNCATE` revoked on `cities`, `operational_zones`, `delivery_areas`, and `store_delivery_area_assignments`. Historical `orders` preserve `resolved_boundary_version_id` and `serviceability_snapshot` across subsequent boundary edits.
 

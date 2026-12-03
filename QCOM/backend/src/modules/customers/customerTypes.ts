@@ -45,6 +45,13 @@ export interface SavedAddressRecord {
   accessibleEntranceLatitude?: number;
   accessibleEntranceLongitude?: number;
   dropoffInstructions?: string;
+  resolvedCityId?: string;
+  resolvedZoneId?: string;
+  resolvedDeliveryAreaId?: string;
+  resolvedBoundaryVersionId?: string;
+  serviceabilityStatus?: string;
+  serviceabilityCheckedAt?: string;
+  isDefault?: boolean;
   createdAt: string;
 }
 

@@ -33,6 +33,7 @@ declare global {
     interface Request {
       auth?: UserAuthContext & {
         sessionId: string;
+        allowedCityIds?: string[];
       };
     }
   }
@@ -145,6 +146,9 @@ export async function authenticate(req: Request, res: Response, next: NextFuncti
     req.auth = {
       ...userContext,
       sessionId: session.id,
+      ...(Array.isArray(payload.allowed_city_ids) && payload.allowed_city_ids.length > 0
+        ? { allowedCityIds: payload.allowed_city_ids.map(String) }
+        : {}),
     };
 
     next();

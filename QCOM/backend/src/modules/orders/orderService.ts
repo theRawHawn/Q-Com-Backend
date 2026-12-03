@@ -11,6 +11,9 @@ import { cancellationService } from './cancellationService.js';
 import { bloomFilterService } from '../resilience/bloomFilterService.js';
 import { isCodPaymentMethod } from '../ledger/ledgerService.js';
 import { env } from '../../config/env.js';
+import { geoAdminService } from '../geo/geoAdminService.js';
+import { GeoError, ServiceabilityCheckResult } from '../geo/geoTypes.js';
+import { serviceabilityService } from '../geo/serviceabilityService.js';
 
 export class OrderService {
   private static orderSequence: number = Math.floor(Math.random() * 10000);
@@ -47,9 +50,34 @@ export class OrderService {
     }
 
     const pool = getPool();
+    const deliveryDest = input.deliveryLocation || input.deliveryAddress || input.jobSite;
+    if (!deliveryDest) {
+      throw new Error('DELIVERY_LOCATION_REQUIRED: A delivery location is required to place this order.');
+    }
 
-    // 1. Resolve merchant
+    const geoEnforced = await geoAdminService.isGeographyEnforcementActive(pool);
+
+    // 1. Resolve merchant (deterministic geographic selection when Sprint 16.5 geo is active)
     let merchantId = input.merchantId;
+
+    if (!merchantId && geoEnforced) {
+      const preSvc = await serviceabilityService.checkServiceability(
+        {
+          latitude: deliveryDest.latitude,
+          longitude: deliveryDest.longitude,
+          storeId: input.storeId,
+          items: input.items.map((i) => ({ productId: i.productId, quantity: i.quantity })),
+          userId: input.userId,
+          bypassCache: true,
+          isCheckout: true,
+        },
+        pool
+      );
+      if (!preSvc.serviceable || !preSvc.selectedStore) {
+        throw new GeoError(preSvc.reasonCode, preSvc.message, 422, preSvc.reasonCode);
+      }
+      merchantId = preSvc.selectedStore.merchantId;
+    }
 
     if (!merchantId) {
       const firstProductId = input.items[0]?.productId;
@@ -85,11 +113,6 @@ export class OrderService {
       }
     }
 
-    const deliveryDest = input.deliveryLocation || input.deliveryAddress || input.jobSite;
-    if (!deliveryDest) {
-      throw new Error('DELIVERY_LOCATION_REQUIRED: A delivery location is required to place this order.');
-    }
-
     const orderId = crypto.randomUUID();
     const orderNumber = this.generateOrderNumber();
     const deliveryOtp = this.generateDeliveryOtp();
@@ -100,9 +123,13 @@ export class OrderService {
     const result = await transaction(async (client: pg.PoolClient) => {
       // If caller passed a quoteId, verify ownership, merchant scope, single-use & expiry under lock
       let lockedQuoteTotal: string | null = null;
+      let expectedDeliveryAreaId: string | null = null;
+      let expectedBoundaryVersionId: string | null = null;
+      let expectedQuoteMerchantId: string | null = null;
       if (input.quoteId) {
         const quoteRowRes = await client.query(
-          `SELECT id, grand_total, expires_at, user_id, merchant_id, is_converted_to_order, order_id
+          `SELECT id, grand_total, expires_at, user_id, merchant_id, is_converted_to_order, order_id,
+                  resolved_delivery_area_id, resolved_boundary_version_id
              FROM pricing_calculation_snapshots
             WHERE id = $1
             FOR UPDATE`,
@@ -141,13 +168,34 @@ export class OrderService {
           );
         }
         lockedQuoteTotal = roundCurrency(qRow.grand_total);
+        expectedDeliveryAreaId = qRow.resolved_delivery_area_id || null;
+        expectedBoundaryVersionId = qRow.resolved_boundary_version_id || null;
+        expectedQuoteMerchantId = qRow.merchant_id || null;
+      }
+
+      // CRITICAL Anti-TOCTOU Gate: lock delivery_areas row, verify PostGIS ST_Covers, hierarchy,
+      // boundary drift, capacity limits & store assignment inside the transaction BEFORE inventory/coupon reservation
+      let verifiedGeo: ServiceabilityCheckResult | undefined;
+      if (geoEnforced) {
+        verifiedGeo = await serviceabilityService.assertCheckoutServiceable({
+          client,
+          latitude: deliveryDest.latitude,
+          longitude: deliveryDest.longitude,
+          merchantId: merchantId!,
+          storeId: input.storeId,
+          userId: input.userId,
+          items: input.items.map((i) => ({ productId: i.productId, quantity: i.quantity })),
+          expectedDeliveryAreaId,
+          expectedBoundaryVersionId,
+          expectedMerchantId: expectedQuoteMerchantId,
+        });
       }
 
       // Compute fresh authoritative pricing inside this transaction BEFORE stock reservation
       const pricingQuote = await pricingEngine.calculate(
         {
           merchantId: merchantId!,
-          storeId: input.storeId,
+          storeId: input.storeId || verifiedGeo?.selectedStore?.storeId || undefined,
           items: input.items.map(i => ({ productId: i.productId, quantity: i.quantity })),
           customerLocation: {
             latitude: deliveryDest.latitude,
@@ -159,6 +207,9 @@ export class OrderService {
           couponCode: input.couponCode,
           userId: input.userId,
           idempotencyKey: input.idempotencyKey ? `${input.idempotencyKey}:order_calc` : undefined,
+          preVerifiedServiceability: verifiedGeo,
+          enforceServiceability: geoEnforced,
+          isCheckout: true,
         },
         client
       );
@@ -198,7 +249,7 @@ export class OrderService {
         await inventoryService.commitStock(orderId, client);
       }
 
-      // Insert Order row with dynamic POS, cess, coupons & promotion funding split
+      // Insert Order row with dynamic POS, cess, coupons, promotion funding split & immutable geographic snapshot
       const insOrderRes = await client.query(`
         INSERT INTO orders (
           id, order_number, user_id, merchant_id, status,
@@ -209,7 +260,9 @@ export class OrderService {
           platform_discount_subsidy, seller_discount_amount,
           payment_method, payment_status, delivery_otp, handover_token,
           jobsite_address, customer_gstin, customer_business_name,
-          place_of_supply_state_code, pricing_snapshot, estimated_delivery_at
+          place_of_supply_state_code, pricing_snapshot, estimated_delivery_at,
+          resolved_city_id, resolved_zone_id, resolved_delivery_area_id, resolved_boundary_version_id,
+          store_id, serviceability_snapshot, serviceability_verified_at
         )
         VALUES (
           $1, $2, $3, $4, 'placed',
@@ -220,7 +273,9 @@ export class OrderService {
           $22, $23,
           $24, 'PENDING', $25, $26,
           $27, $28, $29,
-          $30, $31, $32
+          $30, $31, $32,
+          $33, $34, $35, $36,
+          $37, $38::jsonb, $39
         )
         RETURNING id, order_number, user_id, merchant_id, status,
                   items_subtotal, delivery_fee, handling_fee, urgency_fee, discount_amount,
@@ -230,7 +285,9 @@ export class OrderService {
                   platform_discount_subsidy, seller_discount_amount,
                   payment_method, payment_status,
                   delivery_otp, handover_token, jobsite_address, customer_gstin, customer_business_name,
-                  place_of_supply_state_code, pricing_snapshot, placed_at, estimated_delivery_at, created_at
+                  place_of_supply_state_code, pricing_snapshot, placed_at, estimated_delivery_at, created_at,
+                  resolved_city_id, resolved_zone_id, resolved_delivery_area_id, resolved_boundary_version_id,
+                  store_id, serviceability_snapshot, serviceability_verified_at
       `, [
         orderId,
         orderNumber,
@@ -264,6 +321,13 @@ export class OrderService {
         pricingQuote.placeOfSupplyStateCode,
         JSON.stringify(pricingQuote),
         estimatedDeliveryAt,
+        verifiedGeo?.city?.id || null,
+        verifiedGeo?.operationalZone?.id || null,
+        verifiedGeo?.deliveryArea?.id || null,
+        verifiedGeo?.deliveryArea?.boundaryVersionId || null,
+        pricingQuote.storeId || verifiedGeo?.selectedStore?.storeId || null,
+        verifiedGeo?.snapshot ? JSON.stringify(verifiedGeo.snapshot) : null,
+        verifiedGeo ? new Date() : null,
       ]);
 
       const orderRow = insOrderRes.rows[0];
@@ -366,6 +430,13 @@ export class OrderService {
         customerBusinessName: orderRow.customer_business_name || undefined,
         placeOfSupplyStateCode: orderRow.place_of_supply_state_code,
         pricingSnapshot: orderRow.pricing_snapshot,
+        resolvedCityId: orderRow.resolved_city_id || undefined,
+        resolvedZoneId: orderRow.resolved_zone_id || undefined,
+        resolvedDeliveryAreaId: orderRow.resolved_delivery_area_id || undefined,
+        resolvedBoundaryVersionId: orderRow.resolved_boundary_version_id || undefined,
+        storeId: orderRow.store_id || undefined,
+        serviceabilitySnapshot: orderRow.serviceability_snapshot || undefined,
+        serviceabilityVerifiedAt: orderRow.serviceability_verified_at?.toISOString(),
         placedAt: orderRow.placed_at?.toISOString() || new Date().toISOString(),
         estimatedDeliveryAt: orderRow.estimated_delivery_at?.toISOString(),
         createdAt: orderRow.created_at?.toISOString() || new Date().toISOString(),
@@ -491,6 +562,13 @@ export class OrderService {
         customerBusinessName: r.customer_business_name || undefined,
         placeOfSupplyStateCode: r.place_of_supply_state_code,
         pricingSnapshot: r.pricing_snapshot,
+        resolvedCityId: r.resolved_city_id || undefined,
+        resolvedZoneId: r.resolved_zone_id || undefined,
+        resolvedDeliveryAreaId: r.resolved_delivery_area_id || undefined,
+        resolvedBoundaryVersionId: r.resolved_boundary_version_id || undefined,
+        storeId: r.store_id || undefined,
+        serviceabilitySnapshot: r.serviceability_snapshot || undefined,
+        serviceabilityVerifiedAt: r.serviceability_verified_at?.toISOString(),
         cancellationReason: r.cancellation_reason || undefined,
         placedAt: r.placed_at?.toISOString() || r.created_at?.toISOString(),
         estimatedDeliveryAt: r.estimated_delivery_at?.toISOString(),
@@ -600,6 +678,13 @@ export class OrderService {
       customerBusinessName: r.customer_business_name || undefined,
       placeOfSupplyStateCode: r.place_of_supply_state_code,
       pricingSnapshot: r.pricing_snapshot,
+      resolvedCityId: r.resolved_city_id || undefined,
+      resolvedZoneId: r.resolved_zone_id || undefined,
+      resolvedDeliveryAreaId: r.resolved_delivery_area_id || undefined,
+      resolvedBoundaryVersionId: r.resolved_boundary_version_id || undefined,
+      storeId: r.store_id || undefined,
+      serviceabilitySnapshot: r.serviceability_snapshot || undefined,
+      serviceabilityVerifiedAt: r.serviceability_verified_at?.toISOString(),
       cancellationReason: r.cancellation_reason || undefined,
       placedAt: r.placed_at?.toISOString() || r.created_at?.toISOString(),
       estimatedDeliveryAt: r.estimated_delivery_at?.toISOString(),

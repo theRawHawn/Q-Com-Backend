@@ -12,6 +12,8 @@ import { outboxService } from '../modules/outbox/outboxService.js';
 import { PricingEngineError } from '../modules/pricing/pricingEngine.js';
 import { TaxEngineError } from '../modules/pricing/taxEngine.js';
 import { CouponPromotionError } from '../modules/pricing/couponPromotionService.js';
+import { geoAdminService } from '../modules/geo/geoAdminService.js';
+import { GeoError } from '../modules/geo/geoTypes.js';
 
 export const orderRouter = Router();
 
@@ -108,25 +110,70 @@ orderRouter.post('/create', authenticate, checkoutRateLimiter, async (req: Reque
     merchantId 
   } = req.body;
 
-  const destinationLocation = deliveryLocation || deliveryAddress || rawJobSite;
+  let destinationLocation = deliveryLocation || deliveryAddress || rawJobSite;
 
   if (!items || !Array.isArray(items) || items.length === 0) {
     res.status(400).json({ success: false, error: 'EMPTY_CART', message: 'Cart items are required.' });
     return;
   }
+
+  let resolvedSavedAddress: any = null;
+  if (deliveryAddressId && typeof deliveryAddressId === 'string') {
+    const addrRes = await pool.query(`SELECT * FROM saved_addresses WHERE id = $1 LIMIT 1`, [deliveryAddressId]);
+    if (addrRes.rows.length === 0) {
+      res.status(404).json({ success: false, error: 'ADDRESS_NOT_FOUND', message: 'Saved delivery address not found.' });
+      return;
+    }
+    resolvedSavedAddress = addrRes.rows[0];
+    if (resolvedSavedAddress.user_id !== req.auth!.userId) {
+      res.status(403).json({ success: false, error: 'ADDRESS_ACCESS_DENIED', message: 'Access forbidden: Address belongs to another customer.' });
+      return;
+    }
+    if (!destinationLocation || typeof destinationLocation !== 'object') {
+      destinationLocation = {
+        address: resolvedSavedAddress.address,
+        landmark: resolvedSavedAddress.landmark,
+        latitude: Number(resolvedSavedAddress.latitude),
+        longitude: Number(resolvedSavedAddress.longitude),
+      };
+    }
+  }
+
   if (!destinationLocation || typeof destinationLocation !== 'object') {
-    res.status(400).json({ success: false, error: 'INVALID_LOCATION', message: 'Valid deliveryLocation or deliveryAddress is required.' });
+    res.status(400).json({ success: false, error: 'INVALID_LOCATION', reasonCode: 'INVALID_LOCATION', message: 'Valid deliveryLocation or deliveryAddress is required.' });
     return;
   }
 
-  // Resilient coordinate normalization: accepts deliveryLocation.coordinates.lat/lng, lat/lng, or latitude/longitude
-  const rawLat = destinationLocation.latitude ?? destinationLocation.lat ?? destinationLocation.coordinates?.lat ?? destinationLocation.coordinates?.latitude ?? 12.9352;
-  const rawLng = destinationLocation.longitude ?? destinationLocation.lng ?? destinationLocation.coordinates?.lng ?? destinationLocation.coordinates?.longitude ?? 77.6245;
-  const parsedLat = typeof rawLat === 'number' ? rawLat : parseFloat(rawLat);
-  const parsedLng = typeof rawLng === 'number' ? rawLng : parseFloat(rawLng);
+  const rawLat = destinationLocation.latitude ?? destinationLocation.lat ?? destinationLocation.coordinates?.lat ?? destinationLocation.coordinates?.latitude;
+  const rawLng = destinationLocation.longitude ?? destinationLocation.lng ?? destinationLocation.coordinates?.lng ?? destinationLocation.coordinates?.longitude;
 
-  if (isNaN(parsedLat) || isNaN(parsedLng)) {
-    res.status(400).json({ success: false, error: 'INVALID_LOCATION', message: 'Valid delivery latitude and longitude are required.' });
+  let parsedLat: number;
+  let parsedLng: number;
+  if (rawLat === undefined || rawLng === undefined) {
+    const geoEnforced = await geoAdminService.isGeographyEnforcementActive(pool);
+    if (geoEnforced) {
+      res.status(400).json({
+        success: false,
+        error: 'INVALID_LOCATION',
+        reasonCode: 'INVALID_LOCATION',
+        message: 'Valid finite numeric latitude and longitude are required when geographic serviceability is active.',
+      });
+      return;
+    }
+    parsedLat = rawLat !== undefined ? Number(rawLat) : 12.9352;
+    parsedLng = rawLng !== undefined ? Number(rawLng) : 77.6245;
+  } else {
+    parsedLat = typeof rawLat === 'number' ? rawLat : parseFloat(String(rawLat));
+    parsedLng = typeof rawLng === 'number' ? rawLng : parseFloat(String(rawLng));
+  }
+
+  if (!Number.isFinite(parsedLat) || !Number.isFinite(parsedLng) || parsedLat < -90 || parsedLat > 90 || parsedLng < -180 || parsedLng > 180) {
+    res.status(400).json({
+      success: false,
+      error: 'INVALID_LOCATION',
+      reasonCode: 'INVALID_LOCATION',
+      message: 'Valid finite WGS84 delivery latitude and longitude are required.',
+    });
     return;
   }
 
@@ -433,6 +480,17 @@ orderRouter.post('/create', authenticate, checkoutRateLimiter, async (req: Reque
         error: 'DATABASE_UNAVAILABLE',
         message: 'PostgreSQL database is currently unavailable. Please retry using the same Idempotency-Key.',
         retryAfterSeconds: 3,
+        requestId,
+      });
+      return;
+    }
+
+    if (err instanceof GeoError) {
+      res.status(err.statusCode).json({
+        success: false,
+        error: err.code,
+        ...(err.reasonCode ? { reasonCode: err.reasonCode } : {}),
+        message: err.message,
         requestId,
       });
       return;

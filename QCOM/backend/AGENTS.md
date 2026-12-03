@@ -28,9 +28,9 @@
    ```bash
    npm --prefix QCOM/backend test
    ```
-   All test suites (64 suites + real PG16/Redis 7.0.15 integration harness + container build check) must pass with a 100% success rate.
+   All test suites (65 suites + real PG16/PostGIS 3.4/Redis 7.0.15 integration harness + container build check) must pass with a 100% success rate.
 2. **Database Migrations:**  
-   Always write sequential forward-only migration files in `QCOM/backend/migrations/` using advisory locking (`42424242`). Never mutate historical migration files (`001`–`034`) directly.
+   Always write sequential forward-only migration files in `QCOM/backend/migrations/` using advisory locking (`42424242`). Never mutate historical migration files (`001`–`035`) directly.
 3. **Compiling the Applet:**  
    Verify root compilation using `compile_applet` before completing turns.
 4. **Documentation Sync:**  

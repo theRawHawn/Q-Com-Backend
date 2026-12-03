@@ -11,7 +11,7 @@ export interface AuditEventParams {
   newState?: any;
   ipAddress?: string;
   userAgent?: string;
-  poolOverride?: pg.Pool;
+  poolOverride?: pg.Pool | pg.PoolClient;
 }
 
 /**

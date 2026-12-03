@@ -35,6 +35,7 @@ import { returnRouter } from './routes/returnRoutes.js';
 import { refundRouter } from './routes/refundRoutes.js';
 import { adminCompatibilityRouter } from './routes/adminCompatibilityRoutes.js';
 import { partnerCompatibilityRouter, tasksCompatibilityRouter } from './routes/partnerCompatibilityRoutes.js';
+import { serviceabilityRouter, geoAdminRouter } from './routes/geoRoutes.js';
 
 export function createApp(): Express {
   const app = express();
@@ -245,6 +246,9 @@ export function createApp(): Express {
   });
 
   apiRouter.use('/admin', adminCompatibilityRouter);
+  apiRouter.use('/serviceability', serviceabilityRouter);
+  apiRouter.use('/geo', geoAdminRouter);
+  apiRouter.use('/admin/geo', geoAdminRouter);
   apiRouter.use('/', adminCompatibilityRouter);
   apiRouter.use('/partner', partnerCompatibilityRouter);
   apiRouter.use('/tasks', tasksCompatibilityRouter);

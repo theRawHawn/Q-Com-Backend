@@ -75,6 +75,9 @@ export async function runSeeds(poolOverride?: pg.Pool): Promise<void> {
       { key: 'cod.remit.verify', module: 'settlements', name: 'Verify COD Remittance', desc: 'Independently verify COD remittance and clear liability' },
       { key: 'cod.disputes.resolve', module: 'settlements', name: 'Resolve COD Disputes', desc: 'Resolve COD cash shortages, excesses, and disputes' },
       { key: 'cod.ceiling.override', module: 'settlements', name: 'Override Rider COD Ceiling', desc: 'Authorize temporary rider COD cash ceiling overrides' },
+      { key: 'geo.view', module: 'service_areas', name: 'View Geographic Service Areas', desc: 'Inspect cities, zones, and delivery areas' },
+      { key: 'geo.areas.manage', module: 'service_areas', name: 'Manage Geographic Delivery Areas', desc: 'Create/update operational zones, delivery areas, polygons, and store coverage' },
+      { key: 'geo.cities.manage', module: 'service_areas', name: 'Manage Geographic Cities', desc: 'Create, configure, activate, or suspend operational cities' },
     ];
 
     for (const p of permissions) {
@@ -98,11 +101,11 @@ export async function runSeeds(poolOverride?: pg.Pool): Promise<void> {
 
     const rolePermissionGrants: Record<string, string[]> = {
       SUPER_ADMIN: Array.from(permMap.keys()),
-      OPERATIONS: ['dashboard.view', 'orders.view', 'orders.update_status', 'orders.assign_rider', 'customers.view', 'sellers.view', 'riders.view', 'riders.broadcast', 'service_areas.view', 'cod.remit.receive'],
-      DISPATCHER: ['dashboard.view', 'orders.view', 'orders.update_status', 'orders.assign_rider', 'riders.view', 'riders.broadcast', 'service_areas.view'],
+      OPERATIONS: ['dashboard.view', 'orders.view', 'orders.update_status', 'orders.assign_rider', 'customers.view', 'sellers.view', 'riders.view', 'riders.broadcast', 'service_areas.view', 'geo.view', 'geo.areas.manage', 'cod.remit.receive'],
+      DISPATCHER: ['dashboard.view', 'orders.view', 'orders.update_status', 'orders.assign_rider', 'riders.view', 'riders.broadcast', 'service_areas.view', 'geo.view'],
       FINANCE_ADMIN: ['dashboard.view', 'settlements.view', 'settlements.process', 'refunds.view', 'refunds.approve', 'audit.view', 'cod.remit.verify', 'cod.disputes.resolve', 'cod.ceiling.override'],
-      STORE_OWNER: ['orders.view', 'orders.update_status', 'inventory.view', 'inventory.edit_stock', 'settlements.view'],
-      STORE_MANAGER: ['orders.view', 'orders.update_status', 'inventory.view', 'inventory.edit_stock'],
+      STORE_OWNER: ['orders.view', 'orders.update_status', 'inventory.view', 'inventory.edit_stock', 'settlements.view', 'geo.view'],
+      STORE_MANAGER: ['orders.view', 'orders.update_status', 'inventory.view', 'inventory.edit_stock', 'geo.view'],
       STAFF_PACKER: ['orders.view', 'orders.update_status'],
       RIDER: ['orders.view', 'riders.view', 'cod.remit.submit'],
       CUSTOMER: ['orders.view', 'orders.create'],

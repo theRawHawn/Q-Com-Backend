@@ -342,6 +342,34 @@ export const returnActionRateLimiter = createSlidingWindowRateLimiter({
   skipInTest: true,
 });
 
+// Customer: Geographic Serviceability Check (60 req / min, fail-open)
+export const serviceabilityCheckRateLimiter = createSlidingWindowRateLimiter({
+  limit: 60,
+  windowSec: 60,
+  keyGenerator: (req: Request) => [
+    ...(req.auth?.userId ? [{ key: `user:${req.auth.userId}` }] : []),
+    { key: `ip:${req.ip || req.socket.remoteAddress || '127.0.0.1'}`, limit: 120 },
+  ],
+  scope: 'geo:serviceability_check',
+  errorMessage: 'Too many serviceability check requests. Please slow down and try again shortly.',
+  failureMode: 'open',
+  skipInTest: true,
+});
+
+// Admin: Geographic Hierarchy & Polygon Boundary Mutations (30 req / min, fail-closed)
+export const geoAdminMutationRateLimiter = createSlidingWindowRateLimiter({
+  limit: 30,
+  windowSec: 60,
+  keyGenerator: (req: Request) => [
+    ...(req.auth?.userId ? [{ key: `admin:${req.auth.userId}` }] : []),
+    { key: `ip:${req.ip || req.socket.remoteAddress || '127.0.0.1'}`, limit: 60 },
+  ],
+  scope: 'geo:admin_mutation',
+  errorMessage: 'Geographic administration rate limit reached. Please wait before retrying.',
+  failureMode: 'closed',
+  skipInTest: true,
+});
+
 function createHash(value: string): string {
   return hash('sha256').update(value).digest('hex');
 }

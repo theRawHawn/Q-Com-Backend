@@ -1,6 +1,7 @@
 import { Router, Request, Response } from 'express';
 import { customerService } from '../modules/customers/customerService.js';
 import { authenticate } from '../middleware/auth.js';
+import { GeoError } from '../modules/geo/geoTypes.js';
 
 export const customerRouter = Router();
 
@@ -211,3 +212,72 @@ const handleErasureRequest = async (req: Request, res: Response): Promise<void> 
 
 customerRouter.post('/erasure', authenticate, handleErasureRequest);
 customerRouter.delete('/', authenticate, handleErasureRequest);
+
+function handleAddressGeoError(res: Response, err: any, fallbackCode: string): void {
+  if (err instanceof GeoError) {
+    res.status(err.statusCode).json({
+      success: false,
+      error: err.code,
+      ...(err.reasonCode ? { reasonCode: err.reasonCode } : {}),
+      message: err.message,
+    });
+    return;
+  }
+  res.status(400).json({
+    success: false,
+    error: fallbackCode,
+    message: err.message || 'Address operation failed.',
+  });
+}
+
+customerRouter.get('/addresses', authenticate, async (req: Request, res: Response): Promise<void> => {
+  try {
+    const addresses = await customerService.listSavedAddresses(req.auth!.userId);
+    res.status(200).json({ success: true, addresses });
+  } catch (err: any) {
+    handleAddressGeoError(res, err, 'ADDRESS_LIST_FAILED');
+  }
+});
+
+customerRouter.post('/addresses', authenticate, async (req: Request, res: Response): Promise<void> => {
+  try {
+    const result = await customerService.createSavedAddress(req.auth!.userId, req.body || {});
+    res.status(201).json({ success: true, ...result });
+  } catch (err: any) {
+    handleAddressGeoError(res, err, 'ADDRESS_CREATE_FAILED');
+  }
+});
+
+const handleUpdateAddress = async (req: Request, res: Response): Promise<void> => {
+  try {
+    const result = await customerService.updateSavedAddress(
+      req.auth!.userId,
+      req.params.addressId,
+      req.body || {}
+    );
+    res.status(200).json({ success: true, ...result });
+  } catch (err: any) {
+    handleAddressGeoError(res, err, 'ADDRESS_UPDATE_FAILED');
+  }
+};
+
+customerRouter.put('/addresses/:addressId', authenticate, handleUpdateAddress);
+customerRouter.patch('/addresses/:addressId', authenticate, handleUpdateAddress);
+
+customerRouter.post('/addresses/:addressId/select', authenticate, async (req: Request, res: Response): Promise<void> => {
+  try {
+    const result = await customerService.selectSavedAddress(req.auth!.userId, req.params.addressId);
+    res.status(200).json({ success: true, ...result });
+  } catch (err: any) {
+    handleAddressGeoError(res, err, 'ADDRESS_SELECT_FAILED');
+  }
+});
+
+customerRouter.delete('/addresses/:addressId', authenticate, async (req: Request, res: Response): Promise<void> => {
+  try {
+    await customerService.deleteSavedAddress(req.auth!.userId, req.params.addressId);
+    res.status(200).json({ success: true, message: 'Saved address removed.' });
+  } catch (err: any) {
+    handleAddressGeoError(res, err, 'ADDRESS_DELETE_FAILED');
+  }
+});

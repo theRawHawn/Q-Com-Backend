@@ -21,6 +21,10 @@ import {
 } from './money.js';
 import { taxEngine, TaxEngineError } from './taxEngine.js';
 import { couponPromotionService, CouponPromotionError } from './couponPromotionService.js';
+import { geoAdminService } from '../geo/geoAdminService.js';
+import { GeoError, ServiceabilityCheckResult } from '../geo/geoTypes.js';
+import { assertValidCoordinatePair } from '../geo/polygonValidator.js';
+import { serviceabilityService } from '../geo/serviceabilityService.js';
 
 export const PRICING_ENGINE_VERSION = '3.0.0';
 export const QUOTE_TTL_MINUTES = 15;
@@ -214,6 +218,77 @@ export class PricingEngine {
       }
     }
 
+    // 2b. Authoritative Geographic Serviceability Revalidation
+    let resolvedSvc: ServiceabilityCheckResult | undefined = input.preVerifiedServiceability;
+    const geoEnforced =
+      resolvedSvc !== undefined
+        ? false
+        : (input.enforceServiceability ?? (await geoAdminService.isGeographyEnforcementActive(runner)));
+
+    if (geoEnforced) {
+      let checkLat: number | null = null;
+      let checkLng: number | null = null;
+
+      if (input.customerLocation) {
+        const pair = assertValidCoordinatePair(input.customerLocation.latitude, input.customerLocation.longitude);
+        checkLat = pair.lat;
+        checkLng = pair.lng;
+      } else if (input.deliveryAddressId) {
+        const addrRes = await runner.query(
+          `SELECT user_id, latitude, longitude FROM saved_addresses WHERE id = $1 LIMIT 1`,
+          [input.deliveryAddressId]
+        );
+        if (addrRes.rows.length === 0) {
+          throw new GeoError('ADDRESS_NOT_FOUND', 'Specified deliveryAddressId was not found.', 404);
+        }
+        if (input.userId && addrRes.rows[0].user_id !== input.userId) {
+          throw new GeoError('ADDRESS_ACCESS_DENIED', 'Access forbidden: Address belongs to another customer.', 403);
+        }
+        const pair = assertValidCoordinatePair(
+          Number(addrRes.rows[0].latitude),
+          Number(addrRes.rows[0].longitude)
+        );
+        checkLat = pair.lat;
+        checkLng = pair.lng;
+      }
+
+      if (checkLat === null || checkLng === null) {
+        throw new GeoError(
+          'INVALID_LOCATION',
+          'Valid delivery coordinates or deliveryAddressId are required when geographic serviceability is active.',
+          400,
+          'INVALID_LOCATION'
+        );
+      }
+
+      resolvedSvc = await serviceabilityService.checkServiceability(
+        {
+          latitude: checkLat,
+          longitude: checkLng,
+          merchantId: input.merchantId,
+          storeId,
+          items: normalizedItems,
+          userId: input.userId,
+          bypassCache: Boolean(input.isCheckout),
+          isCheckout: Boolean(input.isCheckout),
+        },
+        runner
+      );
+
+      if (!resolvedSvc.serviceable) {
+        throw new GeoError(
+          resolvedSvc.reasonCode,
+          resolvedSvc.message,
+          422,
+          resolvedSvc.reasonCode
+        );
+      }
+    }
+
+    if (resolvedSvc?.selectedStore?.storeId && !storeId) {
+      storeId = resolvedSvc.selectedStore.storeId;
+    }
+
     // 3. Load Authoritative Product Data, Inventory, and Verified Tax Classification (ZERO TRUST)
     const productIds = normalizedItems.map(i => i.productId);
     const prodRes = await runner.query(
@@ -279,6 +354,8 @@ export class PricingEngine {
     let distanceKm: number;
     if (input.distanceKm !== undefined) {
       distanceKm = Number(toDecimal(input.distanceKm).toFixed(2));
+    } else if (resolvedSvc?.selectedStore) {
+      distanceKm = Number((resolvedSvc.selectedStore.distanceMeters / 1000).toFixed(2));
     } else if (input.customerLocation && merchant.latitude && merchant.longitude) {
       distanceKm = this.calculateDistanceKm(
         Number(merchant.latitude),
@@ -671,6 +748,11 @@ export class PricingEngine {
       expiresAt: expiresAt.toISOString(),
       appliedPromotions: discountEval.appliedPromotions,
       appliedCoupon: discountEval.appliedCoupon,
+      resolvedCityId: resolvedSvc?.city?.id || null,
+      resolvedZoneId: resolvedSvc?.operationalZone?.id || null,
+      resolvedDeliveryAreaId: resolvedSvc?.deliveryArea?.id || null,
+      resolvedBoundaryVersionId: resolvedSvc?.deliveryArea?.boundaryVersionId || null,
+      serviceability: resolvedSvc?.snapshot,
     };
 
     const deliveryCharge = calculatedCharges.find(c => c.chargeType === 'DELIVERY');
@@ -682,9 +764,11 @@ export class PricingEngine {
         (id, idempotency_key, pricing_engine_version, user_id, merchant_id, store_id,
          place_of_supply_state_code, currency, items_subtotal, discount_amount, taxable_amount,
          delivery_fee, handling_fee, platform_fee, cgst_amount, sgst_amount, igst_amount,
-         total_tax, grand_total, gst_tcs_amount, withholding_amount, snapshot_data, expires_at, created_at)
+         total_tax, grand_total, gst_tcs_amount, withholding_amount, snapshot_data,
+         resolved_city_id, resolved_zone_id, resolved_delivery_area_id, resolved_boundary_version_id,
+         serviceability_snapshot, expires_at, created_at)
        VALUES
-        ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, NOW())`,
+        ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27::jsonb, $28, NOW())`,
       [
         quote.quoteId,
         input.idempotencyKey || null,
@@ -708,6 +792,11 @@ export class PricingEngine {
         quote.gstTcs.totalTcsAmount,
         quote.withholding.withholdingAmount,
         JSON.stringify(quote),
+        quote.resolvedCityId || null,
+        quote.resolvedZoneId || null,
+        quote.resolvedDeliveryAreaId || null,
+        quote.resolvedBoundaryVersionId || null,
+        quote.serviceability ? JSON.stringify(quote.serviceability) : null,
         expiresAt,
       ]
     );

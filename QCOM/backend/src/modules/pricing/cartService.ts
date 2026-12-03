@@ -2,6 +2,10 @@ import { getPool, transaction } from '../../database/connection.js';
 import { pricingEngine, PricingEngineError } from './pricingEngine.js';
 import { PricingQuote } from './pricingTypes.js';
 import { roundCurrency } from './money.js';
+import { geoAdminService } from '../geo/geoAdminService.js';
+import { GeoError, ServiceabilitySnapshot } from '../geo/geoTypes.js';
+import { assertValidCoordinatePair } from '../geo/polygonValidator.js';
+import { serviceabilityService } from '../geo/serviceabilityService.js';
 
 export interface CartPriceChangeNotice {
   productId: string;
@@ -16,6 +20,10 @@ export interface PersistentCartView {
   merchantId: string;
   couponCode: string | null;
   placeOfSupplyStateCode: string | null;
+  deliveryAddressId: string | null;
+  deliveryLatitude: number | null;
+  deliveryLongitude: number | null;
+  serviceability: ServiceabilitySnapshot | null;
   items: Array<{
     productId: string;
     quantity: number;
@@ -41,12 +49,157 @@ export class CartService {
     return res.rows[0];
   }
 
+  private async resolveLocationCoords(
+    userId: string,
+    deliveryAddressId?: string,
+    customerLocation?: { latitude: number; longitude: number }
+  ): Promise<{ lat: number; lng: number } | null> {
+    if (customerLocation) {
+      return assertValidCoordinatePair(customerLocation.latitude, customerLocation.longitude);
+    }
+    if (deliveryAddressId) {
+      const pool = getPool();
+      const addrRes = await pool.query(
+        `SELECT user_id, latitude, longitude FROM saved_addresses WHERE id = $1`,
+        [deliveryAddressId]
+      );
+      if (addrRes.rows.length === 0) {
+        throw new GeoError('ADDRESS_NOT_FOUND', 'Saved delivery address not found.', 404);
+      }
+      if (addrRes.rows[0].user_id !== userId) {
+        throw new GeoError('ADDRESS_ACCESS_DENIED', 'Access forbidden: Address belongs to another customer.', 403);
+      }
+      return assertValidCoordinatePair(Number(addrRes.rows[0].latitude), Number(addrRes.rows[0].longitude));
+    }
+    return null;
+  }
+
+  async setDeliveryLocation(params: {
+    userId: string;
+    merchantId: string;
+    deliveryAddressId?: string;
+    customerLocation?: { latitude: number; longitude: number };
+    distanceKm?: number;
+    customerGstin?: string;
+  }): Promise<PersistentCartView> {
+    const pool = getPool();
+    const cart = await this.ensureCart(params.userId, params.merchantId);
+    const coords = await this.resolveLocationCoords(
+      params.userId,
+      params.deliveryAddressId,
+      params.customerLocation
+    );
+    if (!coords) {
+      throw new GeoError('INVALID_LOCATION', 'Valid latitude/longitude or deliveryAddressId is required.', 400, 'INVALID_LOCATION');
+    }
+
+    const itemsRes = await pool.query(
+      `SELECT product_id, quantity FROM cart_items WHERE cart_id = $1`,
+      [cart.id]
+    );
+    const items = itemsRes.rows.map((r) => ({ productId: r.product_id, quantity: Number(r.quantity) }));
+
+    const geoActive = await geoAdminService.isGeographyEnforcementActive(pool);
+    let snapshot: ServiceabilitySnapshot | null = null;
+    if (geoActive) {
+      const svc = await serviceabilityService.checkServiceability(
+        {
+          latitude: coords.lat,
+          longitude: coords.lng,
+          merchantId: params.merchantId,
+          items,
+          userId: params.userId,
+          bypassCache: true,
+        },
+        pool
+      );
+      snapshot = svc.snapshot;
+      if (!svc.serviceable) {
+        await pool.query(
+          `UPDATE carts
+              SET delivery_address_id = $2,
+                  delivery_latitude = $3,
+                  delivery_longitude = $4,
+                  resolved_city_id = $5,
+                  resolved_zone_id = $6,
+                  resolved_delivery_area_id = $7,
+                  resolved_boundary_version_id = $8,
+                  serviceability_status = $9,
+                  serviceability_checked_at = NOW(),
+                  updated_at = NOW()
+            WHERE id = $1`,
+          [
+            cart.id,
+            params.deliveryAddressId || null,
+            coords.lat,
+            coords.lng,
+            svc.city?.id || null,
+            svc.operationalZone?.id || null,
+            svc.deliveryArea?.id || null,
+            svc.deliveryArea?.boundaryVersionId || null,
+            svc.reasonCode,
+          ]
+        );
+        throw new GeoError(svc.reasonCode, svc.message, 422, svc.reasonCode);
+      }
+
+      await pool.query(
+        `UPDATE carts
+            SET delivery_address_id = $2,
+                delivery_latitude = $3,
+                delivery_longitude = $4,
+                resolved_city_id = $5,
+                resolved_zone_id = $6,
+                resolved_delivery_area_id = $7,
+                resolved_boundary_version_id = $8,
+                serviceability_status = $9,
+                serviceability_checked_at = NOW(),
+                updated_at = NOW()
+          WHERE id = $1`,
+        [
+          cart.id,
+          params.deliveryAddressId || null,
+          coords.lat,
+          coords.lng,
+          svc.city?.id || null,
+          svc.operationalZone?.id || null,
+          svc.deliveryArea?.id || null,
+          svc.deliveryArea?.boundaryVersionId || null,
+          svc.reasonCode,
+        ]
+      );
+    } else {
+      await pool.query(
+        `UPDATE carts
+            SET delivery_address_id = $2,
+                delivery_latitude = $3,
+                delivery_longitude = $4,
+                serviceability_status = 'UNVERIFIED',
+                updated_at = NOW()
+          WHERE id = $1`,
+        [cart.id, params.deliveryAddressId || null, coords.lat, coords.lng]
+      );
+    }
+
+    return this.getCart({
+      userId: params.userId,
+      merchantId: params.merchantId,
+      deliveryAddressId: params.deliveryAddressId,
+      customerLocation: { latitude: coords.lat, longitude: coords.lng },
+      customerGstin: params.customerGstin,
+      distanceKm: params.distanceKm,
+      precomputedServiceability: snapshot,
+    });
+  }
+
   async getCart(params: {
     userId: string;
     merchantId: string;
     deliveryAddressId?: string;
+    customerLocation?: { latitude: number; longitude: number };
     customerGstin?: string;
     distanceKm?: number;
+    precomputedServiceability?: ServiceabilitySnapshot | null;
   }): Promise<PersistentCartView> {
     const pool = getPool();
     const cart = await this.ensureCart(params.userId, params.merchantId);
@@ -78,6 +231,65 @@ export class CartService {
       }
     }
 
+    const effectiveAddressId = params.deliveryAddressId || cart.delivery_address_id || undefined;
+    let effectiveLocation = params.customerLocation;
+    if (!effectiveLocation && cart.delivery_latitude != null && cart.delivery_longitude != null) {
+      effectiveLocation = {
+        latitude: Number(cart.delivery_latitude),
+        longitude: Number(cart.delivery_longitude),
+      };
+    }
+
+    let serviceability: ServiceabilitySnapshot | null = params.precomputedServiceability || null;
+    const geoActive = await geoAdminService.isGeographyEnforcementActive(pool);
+    const hasExplicitOrSavedLoc = Boolean(effectiveLocation || effectiveAddressId);
+
+    if (geoActive && hasExplicitOrSavedLoc && !serviceability) {
+      const coords = await this.resolveLocationCoords(params.userId, effectiveAddressId, effectiveLocation);
+      if (coords) {
+        const svc = await serviceabilityService.checkServiceability(
+          {
+            latitude: coords.lat,
+            longitude: coords.lng,
+            merchantId: params.merchantId,
+            items: itemsRes.rows.map((r) => ({ productId: r.product_id, quantity: Number(r.quantity) })),
+            userId: params.userId,
+            bypassCache: true,
+          },
+          pool
+        );
+        serviceability = svc.snapshot;
+        await pool.query(
+          `UPDATE carts
+              SET delivery_address_id = $2,
+                  delivery_latitude = $3,
+                  delivery_longitude = $4,
+                  resolved_city_id = $5,
+                  resolved_zone_id = $6,
+                  resolved_delivery_area_id = $7,
+                  resolved_boundary_version_id = $8,
+                  serviceability_status = $9,
+                  serviceability_checked_at = NOW(),
+                  updated_at = NOW()
+            WHERE id = $1`,
+          [
+            cart.id,
+            effectiveAddressId || null,
+            coords.lat,
+            coords.lng,
+            svc.city?.id || null,
+            svc.operationalZone?.id || null,
+            svc.deliveryArea?.id || null,
+            svc.deliveryArea?.boundaryVersionId || null,
+            svc.reasonCode,
+          ]
+        );
+        if (!svc.serviceable) {
+          throw new GeoError(svc.reasonCode, svc.message, 422, svc.reasonCode);
+        }
+      }
+    }
+
     let quote: PricingQuote | null = null;
     if (itemsRes.rows.length > 0) {
       quote = await pricingEngine.calculate(
@@ -90,12 +302,18 @@ export class CartService {
           })),
           couponCode: cart.coupon_code || undefined,
           placeOfSupplyStateCode: cart.place_of_supply_state_code || undefined,
-          deliveryAddressId: params.deliveryAddressId,
+          deliveryAddressId: effectiveAddressId,
+          customerLocation: effectiveLocation,
           customerGstin: params.customerGstin,
           distanceKm: params.distanceKm,
+          enforceServiceability: geoActive && hasExplicitOrSavedLoc,
         },
         pool
       );
+
+      if (!serviceability && quote.serviceability) {
+        serviceability = quote.serviceability;
+      }
 
       await pool.query(
         `UPDATE carts
@@ -111,6 +329,10 @@ export class CartService {
       merchantId: cart.merchant_id,
       couponCode: cart.coupon_code || null,
       placeOfSupplyStateCode: cart.place_of_supply_state_code || null,
+      deliveryAddressId: effectiveAddressId || null,
+      deliveryLatitude: effectiveLocation ? effectiveLocation.latitude : null,
+      deliveryLongitude: effectiveLocation ? effectiveLocation.longitude : null,
+      serviceability,
       items: itemsRes.rows.map((r) => ({
         productId: r.product_id,
         quantity: Number(r.quantity),
@@ -129,6 +351,8 @@ export class CartService {
     productId: string;
     quantity: number;
     placeOfSupplyStateCode?: string;
+    deliveryAddressId?: string;
+    customerLocation?: { latitude: number; longitude: number };
     distanceKm?: number;
   }): Promise<PersistentCartView> {
     if (!Number.isInteger(params.quantity) || params.quantity < 0) {
@@ -141,6 +365,27 @@ export class CartService {
         merchantId: params.merchantId,
         productId: params.productId,
       });
+    }
+
+    if (params.customerLocation || params.deliveryAddressId) {
+      const coords = await this.resolveLocationCoords(
+        params.userId,
+        params.deliveryAddressId,
+        params.customerLocation
+      );
+      if (coords && (await geoAdminService.isGeographyEnforcementActive())) {
+        const svc = await serviceabilityService.checkServiceability({
+          latitude: coords.lat,
+          longitude: coords.lng,
+          merchantId: params.merchantId,
+          items: [{ productId: params.productId, quantity: params.quantity }],
+          userId: params.userId,
+          bypassCache: true,
+        });
+        if (!svc.serviceable) {
+          throw new GeoError(svc.reasonCode, svc.message, 422, svc.reasonCode);
+        }
+      }
     }
 
     await transaction(async (client) => {
@@ -185,6 +430,8 @@ export class CartService {
     return this.getCart({
       userId: params.userId,
       merchantId: params.merchantId,
+      deliveryAddressId: params.deliveryAddressId,
+      customerLocation: params.customerLocation,
       distanceKm: params.distanceKm,
     });
   }

@@ -1,6 +1,6 @@
 services:
   postgres:
-    image: postgres:16.6-alpine
+    image: postgis/postgis:16-3.4-alpine
     environment:
       POSTGRES_USER: qcom_it_admin
       POSTGRES_PASSWORD: ${QCOM_IT_POSTGRES_PASSWORD:?Set QCOM_IT_POSTGRES_PASSWORD for local integration services}

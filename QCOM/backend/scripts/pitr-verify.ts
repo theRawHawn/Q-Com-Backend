@@ -99,7 +99,7 @@ async function insertSyntheticGlBatch(
  * Executes a real, non-production PostgreSQL 16.6 WAL archiving & Point-In-Time Recovery (PITR) verification
  * using isolated Docker containers and host WAL archive storage:
  *  1. Starts primary PG 16.6 container with wal_level=replica, archive_mode=on, archive_command copying WAL segments.
- *  2. Applies QCOM migrations 001-034 and writes Batch 1 (pre-pg_basebackup).
+ *  2. Applies QCOM migrations 001-035 and writes Batch 1 (pre-pg_basebackup).
  *  3. Captures pg_basebackup (--format=tar).
  *  4. Writes Batch 2 (post-pg_basebackup, pre-recovery target — must appear via WAL replay).
  *  5. Records recovery_target_time T and named restore point, waits safely, then writes Batch 3 (post-target).
@@ -147,7 +147,7 @@ export async function executeRealContainerPitrVerification(): Promise<PitrVerifi
       '-e', `POSTGRES_DB=qcom_pitr_src`,
       '-p', '127.0.0.1:0:5432',
       '-v', `${walDir}:/wal_archive`,
-      'postgres:16.6-alpine',
+      'postgis/postgis:16-3.4-alpine',
       'postgres',
       '-c', 'wal_level=replica',
       '-c', 'archive_mode=on',
@@ -277,7 +277,7 @@ export async function executeRealContainerPitrVerification(): Promise<PitrVerifi
       '-p', '127.0.0.1:0:5432',
       '-v', `${restoredDataDir}:/var/lib/postgresql/data_restored`,
       '-v', `${walDir}:/wal_archive:ro`,
-      'postgres:16.6-alpine',
+      'postgis/postgis:16-3.4-alpine',
       'sh', '-c',
       'chown -R postgres:postgres /var/lib/postgresql/data_restored && chmod 700 /var/lib/postgresql/data_restored && exec su-exec postgres postgres -D /var/lib/postgresql/data_restored',
     ]);

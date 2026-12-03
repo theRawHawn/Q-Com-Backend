@@ -131,12 +131,14 @@ export async function applyPostMigrationRoleGrants(targetDbAdminPool: pg.Pool): 
     `ALTER DEFAULT PRIVILEGES FOR ROLE qcom_migrator IN SCHEMA public GRANT USAGE, SELECT ON SEQUENCES TO qcom_app_runtime`
   );
 
-  // Strictly block UPDATE/DELETE/TRUNCATE at PostgreSQL privilege level on immutable ledger tables
+  // Strictly block UPDATE/DELETE/TRUNCATE at PostgreSQL privilege level on immutable ledger & geo history tables
   const ledgerTables = [
     'general_ledger_entries',
     'ledger_journal_batches',
     'seller_ledgers',
     'rider_ledgers',
+    'geographic_boundary_versions',
+    'geographic_audit_events',
   ];
   for (const tbl of ledgerTables) {
     const exists = await targetDbAdminPool.query(`SELECT to_regclass($1) AS oid`, [`public.${tbl}`]);
@@ -146,7 +148,7 @@ export async function applyPostMigrationRoleGrants(targetDbAdminPool: pg.Pool): 
     }
   }
 
-  // Strictly block DELETE/TRUNCATE on statutory/financial transactional & audit tables
+  // Strictly block DELETE/TRUNCATE on statutory/financial transactional, geographic & audit tables
   const deleteProtectedRuntimeTables = [
     'orders',
     'invoices',
@@ -157,6 +159,10 @@ export async function applyPostMigrationRoleGrants(targetDbAdminPool: pg.Pool): 
     'cod_collections',
     'cod_remittances',
     'operational_alert_events',
+    'cities',
+    'operational_zones',
+    'delivery_areas',
+    'store_delivery_area_assignments',
   ];
   for (const tbl of deleteProtectedRuntimeTables) {
     const exists = await targetDbAdminPool.query(`SELECT to_regclass($1) AS oid`, [`public.${tbl}`]);

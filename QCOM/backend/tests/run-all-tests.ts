@@ -64,11 +64,12 @@ import { runSprint16_1IndependentFinancialIntegrityTests } from './sprint16-1-in
 import { runSprint16_2ProductionSecurityAndResilienceTests } from './sprint16-2-production-security-and-resilience.test.js';
 import { runSprint16_3ProductionReadinessTests } from './sprint16-3-production-readiness-and-alerting.test.js';
 import { runSprint16_4CloudStagingDrVerificationTests } from './sprint16-4-cloud-staging-dr-verification.test.js';
+import { runSprint16_5GeographicServiceabilityTests } from './sprint16-5-geographic-serviceability.test.js';
 import { verifyRedisExactVersion } from '../scripts/verify-redis-version.js';
 
 async function runAllTests() {
   console.log('===========================================================');
-  console.log('  QCOM Unified Backend Engine — Automated Test Suite (Sprint 1–16.4)');
+  console.log('  QCOM Unified Backend Engine — Automated Test Suite (Sprint 1–16.5)');
   console.log('===========================================================');
   const start = Date.now();
   try {
@@ -231,6 +232,9 @@ async function runAllTests() {
 
     // Sprint 16.4 Cloud Staging, Container, TLS, Alerting & Disaster Recovery Tests
     await runSprint16_4CloudStagingDrVerificationTests();
+
+    // Sprint 16.5 Geographic Serviceability, Geofencing & Delivery Zone Architecture Tests
+    await runSprint16_5GeographicServiceabilityTests();
 
     const duration = ((Date.now() - start) / 1000).toFixed(2);
     console.log('\n===========================================================');

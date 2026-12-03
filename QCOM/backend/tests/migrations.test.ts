@@ -10,7 +10,7 @@ export async function testMigrations() {
   try {
     // 1. Verify migration files discovery
     const files = getMigrationFiles();
-    assert.ok(files.length >= 11, `Expected at least 11 SQL migration files, found ${files.length}`);
+    assert.ok(files.length >= 35, `Expected at least 35 SQL migration files, found ${files.length}`);
     console.log(`✓ Discovered ${files.length} migration files in order: ${files.map(f => f.version).join(', ')}`);
 
     // 2. Apply migrations
@@ -67,6 +67,12 @@ export async function testMigrations() {
       'refunds',
       'order_returns',
       'order_return_items',
+      'cities',
+      'operational_zones',
+      'delivery_areas',
+      'geographic_boundary_versions',
+      'store_delivery_area_assignments',
+      'geographic_audit_events',
     ];
 
     for (const table of expectedTables) {

@@ -1,3 +1,5 @@
+import type { ServiceabilityCheckResult, ServiceabilitySnapshot } from '../geo/geoTypes.js';
+
 export type ChargeType = 'DELIVERY' | 'HANDLING' | 'PLATFORM' | 'OTHER';
 export type TaxBucket = 'SELLER_GOODS' | 'QCOM_SERVICE_FEES' | 'STATUTORY_COLLECTIONS';
 export type TaxCategory = 'TAXABLE' | 'EXEMPT' | 'NIL_RATED' | 'ZERO_RATED';
@@ -26,6 +28,9 @@ export interface PricingEngineInput {
   userId?: string;
   idempotencyKey?: string;
   isFirstOrderOverride?: boolean;
+  enforceServiceability?: boolean;
+  isCheckout?: boolean;
+  preVerifiedServiceability?: ServiceabilityCheckResult;
 }
 
 export interface AppliedDiscountDetail {
@@ -213,6 +218,11 @@ export interface PricingQuote {
     sellerShareAmount?: string;
     platformShareAmount?: string;
   };
+  resolvedCityId?: string | null;
+  resolvedZoneId?: string | null;
+  resolvedDeliveryAreaId?: string | null;
+  resolvedBoundaryVersionId?: string | null;
+  serviceability?: ServiceabilitySnapshot;
 }
 
 export interface SellerProductTaxRecord {

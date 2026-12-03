@@ -13,6 +13,7 @@ export interface JwtPayload {
   roles: string[];        // Assigned role codes
   phone?: string;
   email?: string;
+  allowed_city_ids?: string[];
   iat: number;            // Issued at (seconds)
   exp: number;            // Expiration (seconds)
   iss: string;            // Issuer
@@ -50,6 +51,7 @@ export function signAccessToken(
     roles: payload.roles,
     phone: payload.phone,
     email: payload.email,
+    ...(Array.isArray(payload.allowed_city_ids) ? { allowed_city_ids: payload.allowed_city_ids } : {}),
     iat: nowSec,
     exp: nowSec + ttlSec,
     iss: env.JWT_ISSUER,

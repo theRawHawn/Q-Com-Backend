@@ -1,7 +1,7 @@
 # QCOM Platform — Local Setup & Deployment Guide (SETUP)
 
 **Runtime:** Node.js v20.x or v22.x  
-**Database:** PostgreSQL 16+  
+**Database:** PostgreSQL 16+ with PostGIS (`>= 3.4`, `postgis/postgis:16-3.4-alpine` in Docker/CI)  
 **Cache/Broker (Local Dev & Integration Testing / CI):** Redis **7.0.15** (`redis:7.0.15-alpine`)  
 **Cache/Broker (Production):** Managed Redis HA Cluster (`>= 7.0.15`)
 
@@ -44,7 +44,7 @@ QCOM pins **exact Redis `7.0.15`** (`redis:7.0.15-alpine`) across local integrat
 
 ### Option A: Docker (Standalone or Compose)
 
-1. Start PostgreSQL 16 and Redis `7.0.15`:
+1. Start PostgreSQL 16 (with PostGIS 3.4) and Redis `7.0.15`:
    ```bash
    docker compose -f QCOM/backend/docker-compose.integration.yml up -d
    ```
@@ -73,7 +73,7 @@ If the active Redis server does not report exact `redis_version:7.0.15`, `verify
 
 ### Database Migrations & Seeds
 
-1. Run schema migrations (`001`–`034`):
+1. Run schema migrations (`001`–`035`, automatically enabling `postgis` when available):
    ```bash
    npm --prefix QCOM/backend run db:migrate
    ```
@@ -126,4 +126,5 @@ If the active Redis server does not report exact `redis_version:7.0.15`, `verify
 - **`ECONNREFUSED 127.0.0.1:5432`:** PostgreSQL server is not running or incorrect port configured.
 - **`Advisory lock timeout during migration`:** A previous migration process terminated abruptly while holding lock `42424242`. Release using: `SELECT pg_advisory_unlock(42424242);`.
 - **`[FATAL] Redis version mismatch detected`:** Your local Redis instance is not `7.0.15`. Stop the mismatched instance or point `REDIS_URL` to a `redis:7.0.15-alpine` container (`docker run -d --name qcom-redis -p 6379:6379 redis:7.0.15-alpine`).
+- **`503 POSTGIS_UNAVAILABLE`:** Your PostgreSQL 16 server is missing the `postgis` extension (never silently bypassed in PostgreSQL mode). Use `postgis/postgis:16-3.4-alpine` or install `postgresql-16-postgis-3` and execute `CREATE EXTENSION IF NOT EXISTS "postgis";`.
 - **`Redis connection refused`:** When running the app server standalone in `NODE_ENV=development` (outside integration tests), non-critical caches degrade gracefully; integration tests and production rate-limiting require live Redis (`FORCE_REDIS=1`).

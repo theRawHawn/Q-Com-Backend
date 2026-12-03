@@ -1,7 +1,7 @@
 # QCOM Platform — Product Requirements Document (PRD)
 
-**Document Version:** 1.3.0 (Sprint 16.3 Staging Verified Baseline)  
-**Status:** Approved With Conditions — Staging Only (Managed Cloud PITR, Alert Sink, PSP, Legal/DPO & Tax/CA Sign-Offs Pending Production)  
+**Document Version:** 1.4.0 (Sprint 16.5 Staging Verified Baseline)  
+**Status:** Approved for Staging (Managed Cloud DB/PostGIS/PITR, HA Redis, Alert Sink, PSP, Founder Launch Geography Approval & Legal/DPO/Tax Sign-Offs Pending Production)  
 **Audience:** Engineering, Architecture, Product, Operations  
 
 ---
@@ -59,7 +59,8 @@ The core mandate is **zero-inventory-oversell, tamper-proof statutory tax compli
 
 ## 4. Core Business Workflows
 
-1. **Checkout & Quoting:** Calculate distance-based delivery fees, handling fees, coupon/promotion splits, and GST/Cess (`tax_inclusive`/`tax_exclusive`; CGST + SGST intra-state vs. IGST inter-state via `indian_states`) with `bignumber.js` rounding and single-use quote (`409 PRICE_CHANGED`/`QUOTE_EXPIRED`) validation.
+1. **Geographic Serviceability & Checkout Revalidation:** Delivery feasibility resolves strictly server-side from WGS84 `(latitude, longitude)` coordinates against the active 4-tier hierarchy (`City -> Operational Zone -> Delivery Area -> Store`) using PostGIS `ST_Covers`/`ST_Distance`, operating hours, capacity caps, and deterministic store ranking (`merchant_id`). Revalidated across saved addresses, carts, pricing quotes, and `orders/create` (`delivery_areas FOR UPDATE`); zero real commercial zones are pre-activated without founder approval.
+2. **Checkout & Quoting:** Calculate distance-based delivery fees, handling fees, coupon/promotion splits, and GST/Cess (`tax_inclusive`/`tax_exclusive`; CGST + SGST intra-state vs. IGST inter-state via `indian_states`) with `bignumber.js` rounding and single-use quote (`409 PRICE_CHANGED`/`QUOTE_EXPIRED`/`SERVICEABILITY_CHANGED_REQUOTE_REQUIRED`) validation.
 2. **Order Placement & Stock Commitment:** Row-level locking (`SELECT ... FOR UPDATE`) serializes inventory stock, user `first_order_only` constraints, and coupon/promotion redemption slots without overselling or over-redemption.
 3. **Dispatch & Assignment:** Proximity-based delivery trip broadcasting. Concurrency-safe atomic updates ensure a single rider claims the trip without race conditions.
 4. **Fulfillment Handshake & COD Custody:** Dual-confirmation customer delivery OTP handshake with server-derived COD collection tracking and 3-stage separation-of-duties cash remittance (`SUBMITTED -> RECEIVED -> VERIFIED`).

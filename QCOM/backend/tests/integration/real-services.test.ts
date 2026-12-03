@@ -417,6 +417,7 @@ async function runPostgresChecks(
       assert.ok(applied.some((name) => name.startsWith('032_')), 'Fresh database must apply migration 032.');
       assert.ok(applied.some((name) => name.startsWith('033_')), 'Fresh database must apply migration 033.');
       assert.ok(applied.some((name) => name.startsWith('034_')), 'Fresh database must apply migration 034.');
+      assert.ok(applied.some((name) => name.startsWith('035_')), 'Fresh database must apply migration 035.');
       assert.deepEqual(await runMigrations({ poolOverride: freshPool }), [], 'A migration rerun must apply no changes.');
 
       const previousFiles = migrationFiles.filter((migration) => Number(migration.version) < 25);
@@ -447,11 +448,26 @@ async function runPostgresChecks(
       assert.ok(upgradeApplied.some((name) => name.startsWith('032_')), 'Upgrade must apply migration 032.');
       assert.ok(upgradeApplied.some((name) => name.startsWith('033_')), 'Upgrade must apply migration 033.');
       assert.ok(upgradeApplied.some((name) => name.startsWith('034_')), 'Upgrade must apply migration 034.');
+      assert.ok(upgradeApplied.some((name) => name.startsWith('035_')), 'Upgrade must apply migration 035.');
       const upgradedAlertTable = await upgradePool.query<{ table_name: string }>(
         `SELECT table_name FROM information_schema.tables
          WHERE table_schema = current_schema() AND table_name = 'operational_alert_events'`
       );
       assert.equal(upgradedAlertTable.rowCount, 1, 'Migration 034 operational_alert_events table must exist on upgraded DB.');
+      const upgradedGeoTables = await upgradePool.query<{ table_name: string }>(
+        `SELECT table_name FROM information_schema.tables
+         WHERE table_schema = current_schema()
+           AND table_name IN ('cities', 'operational_zones', 'delivery_areas', 'geographic_boundary_versions', 'store_delivery_area_assignments', 'geographic_audit_events')`
+      );
+      assert.equal(upgradedGeoTables.rowCount, 6, 'Migration 035 geographic tables must exist on upgraded DB.');
+      const upgradedPostgis = await upgradePool.query(`SELECT PostGIS_Version() AS v`);
+      assert.ok(upgradedPostgis.rows[0]?.v, 'PostGIS extension must be active on upgraded DB.');
+      const upgradedGistIdx = await upgradePool.query(
+        `SELECT indexname FROM pg_indexes
+          WHERE schemaname = current_schema()
+            AND indexname IN ('idx_geo_boundary_versions_geom_gist', 'idx_geo_boundary_versions_geog_gist', 'idx_merchants_geog_gist')`
+      );
+      assert.equal(upgradedGistIdx.rowCount, 3, 'Migration 035 GiST spatial indexes must exist on upgraded DB.');
       const upgradedTripIndexes = await upgradePool.query<{ indexname: string }>(
         `SELECT indexname FROM pg_indexes
          WHERE schemaname = current_schema()
@@ -630,8 +646,16 @@ async function runPostgresChecks(
         redisModule,
         redisUrl,
       });
+      await runSprint16_5PostgisChecks({
+        adminUrl,
+        adminPool,
+        freshName,
+        freshPool,
+        redisModule,
+        redisUrl,
+      });
 
-      console.log('PostgreSQL 16 fresh/upgrade migrations (001-034), Sprint 15.7-16.4 privilege isolation, backup/restore, WAL/PITR, alerting, failure-injection & load/soak checks passed.');
+      console.log('PostgreSQL 16 + PostGIS fresh/upgrade migrations (001-035), Sprint 15.7-16.5 privilege isolation, spatial indexes, backup/restore, WAL/PITR, alerting, concurrency & load/soak checks passed.');
     } finally {
       setPool(null);
       await Promise.all([freshPool.end(), upgradePool.end()]);
@@ -3068,6 +3092,462 @@ async function runSprint16_4CloudStagingAndFailureTests(ctx: {
   await paymentReconciliationService.runReconciliation({ orderId: codOrd.order.id, triggeredBy: 's164_final' });
 
   console.log('✓ [PG16-16.4] All Sprint 16.4 DB/Redis failure-injection, concurrency, financial & load/soak checks passed on PG 16.6 + Redis 7.0.15.');
+}
+
+async function runSprint16_5PostgisChecks(ctx: {
+  adminUrl: URL;
+  adminPool: import('pg').Pool;
+  freshName: string;
+  freshPool: import('pg').Pool;
+  redisModule: typeof import('../../src/database/redis.js');
+  redisUrl: URL;
+}): Promise<void> {
+  const { adminUrl, adminPool, freshName, freshPool } = ctx;
+  const pgMod = await import('pg');
+  const crypto = await import('node:crypto');
+  const { setPool } = await import('../../src/database/connection.js');
+  const {
+    provisionLeastPrivilegeRoles,
+    applyPostMigrationRoleGrants,
+    buildRoleConnectionUrl,
+  } = await import('../../scripts/provision-db-roles.js');
+  const { geoAdminService } = await import('../../src/modules/geo/geoAdminService.js');
+  const { serviceabilityService } = await import('../../src/modules/geo/serviceabilityService.js');
+  const { orderService } = await import('../../src/modules/orders/orderService.js');
+  const { pricingEngine } = await import('../../src/modules/pricing/pricingEngine.js');
+
+  console.log('\n[PG16-16.5] Running Real PostgreSQL 16 + PostGIS + Redis 7.0.15 Geographic Serviceability Suite...');
+  setPool(freshPool);
+
+  // 1. Verify PostGIS version, spatial columns, GiST indexes, CHECK constraints & immutability triggers
+  const postgisVer = await freshPool.query<{ full_ver: string }>(`SELECT PostGIS_Full_Version() AS full_ver`);
+  assert.ok(postgisVer.rows[0]?.full_ver, 'PostGIS must be installed in real PostgreSQL 16 container');
+  console.log(`[PG16-16.5] PostGIS Verified: ${postgisVer.rows[0].full_ver.split('"')[0].trim()}`);
+
+  const geoPasswords = {
+    migratorPassword: `GeoMig_${crypto.randomBytes(8).toString('hex')}`,
+    appRuntimePassword: `GeoRt_${crypto.randomBytes(8).toString('hex')}`,
+    readOnlyPassword: `GeoRo_${crypto.randomBytes(8).toString('hex')}`,
+  };
+  await provisionLeastPrivilegeRoles(adminPool, freshName, geoPasswords);
+  await applyPostMigrationRoleGrants(freshPool);
+  const runtimePool = new pgMod.default.Pool({
+    connectionString: buildRoleConnectionUrl(adminUrl.toString(), 'qcom_app_runtime', geoPasswords.appRuntimePassword, freshName),
+    max: 4,
+  });
+  try {
+    const postgisRt = await runtimePool.query(`SELECT ST_Covers(ST_GeomFromText('POLYGON((0 0,1 0,1 1,0 1,0 0))',4326), ST_SetSRID(ST_MakePoint(0.5,0.5),4326)) AS ok`);
+    assert.equal(postgisRt.rows[0].ok, true, 'qcom_app_runtime must be able to execute PostGIS spatial predicates');
+    await assert.rejects(
+      () => runtimePool.query(`DELETE FROM geographic_boundary_versions WHERE id = $1`, [crypto.randomUUID()]),
+      (err: any) => err?.code === '42501',
+      'qcom_app_runtime must be denied DELETE on geographic_boundary_versions'
+    );
+    await assert.rejects(
+      () => runtimePool.query(`DELETE FROM geographic_audit_events WHERE id = $1`, [crypto.randomUUID()]),
+      (err: any) => err?.code === '42501',
+      'qcom_app_runtime must be denied DELETE on geographic_audit_events'
+    );
+  } finally {
+    await runtimePool.end();
+  }
+
+  // 2. Verify PostGIS CHECK constraint & immutability trigger as owner/migrator
+  const custRow = (await freshPool.query(`SELECT id FROM users ORDER BY created_at ASC LIMIT 1`)).rows[0];
+  const sysActor = { actorId: custRow.id as string, actorRole: 'SUPER_ADMIN', ipAddress: '127.0.0.1' };
+  const merchRow = (
+    await freshPool.query(`SELECT id, latitude, longitude FROM merchants WHERE merchant_code = 'MERCH-BLR-01' LIMIT 1`)
+  ).rows[0];
+  const merchantAId = merchRow.id as string;
+  const prodRow = (
+    await freshPool.query(
+      `SELECT p.id FROM products p JOIN store_inventory si ON si.product_id = p.id
+        WHERE si.merchant_id = $1 AND si.is_available = TRUE LIMIT 1`,
+      [merchantAId]
+    )
+  ).rows[0];
+
+  await freshPool.query(
+    `UPDATE merchants SET latitude = 12.9000, longitude = 77.6000, status = 'ACTIVE', is_online = TRUE, is_paused = FALSE WHERE id = $1`,
+    [merchantAId]
+  );
+  await freshPool.query(
+    `UPDATE store_inventory SET stock_count = 500, reserved_count = 0, is_available = TRUE WHERE merchant_id = $1 AND product_id = $2`,
+    [merchantAId, prodRow.id]
+  );
+
+  // Ensure second merchant exists for multi-store checks
+  let merchantBId: string;
+  const mBRes = await freshPool.query(`SELECT id FROM merchants WHERE merchant_code = 'MERCH-BLR-02' LIMIT 1`);
+  if (mBRes.rows.length > 0) {
+    merchantBId = mBRes.rows[0].id;
+  } else {
+    merchantBId = crypto.randomUUID();
+    await freshPool.query(
+      `INSERT INTO merchants (
+         id, merchant_code, name, business_name, constitution_type, pan_number, pan_status,
+         locality, address, latitude, longitude, phone, gstin, state_code, service_radius_meters, status, is_online
+       ) VALUES (
+         $1, 'MERCH-BLR-02', 'PG16 Merchant B', 'PG16 Merchant B Pvt Ltd', 'COMPANY', 'ABCDE1234F', 'VALID_PAN',
+         'PG16 Locality', 'PG16 Road', 12.9030, 77.6030, '+91-9845099998', '29ABCDE1234F2Z5', '29', 10000, 'ACTIVE', TRUE
+       )`,
+      [merchantBId]
+    );
+  }
+
+  // Create synthetic City + Zone + Polygon Delivery Areas
+  const pgCity = await geoAdminService.createCity(
+    { code: 'PG16-TEST-CITY', name: 'PG16 Synthetic City', state: 'Karnataka', stateCode: '29', status: 'ACTIVE' },
+    sysActor
+  );
+  const pgZone = await geoAdminService.createZone(
+    { cityId: pgCity.id, code: 'PG16-TEST-ZONE', name: 'PG16 Synthetic Zone', status: 'ACTIVE' },
+    sysActor
+  );
+
+  const squareWithHole = {
+    type: 'Polygon' as const,
+    coordinates: [
+      [
+        [77.595, 12.895],
+        [77.605, 12.895],
+        [77.605, 12.905],
+        [77.595, 12.905],
+        [77.595, 12.895],
+      ],
+      [
+        [77.598, 12.898],
+        [77.599, 12.898],
+        [77.599, 12.899],
+        [77.598, 12.899],
+        [77.598, 12.898],
+      ],
+    ],
+  };
+
+  const { deliveryArea: mainArea, boundaryVersion: boundaryV1 } = await geoAdminService.createDeliveryArea(
+    {
+      cityId: pgCity.id,
+      zoneId: pgZone.id,
+      code: 'PG16-AREA-MAIN',
+      name: 'PG16 Synthetic Main Area',
+      status: 'ACTIVE',
+      priority: 10,
+      maxConcurrentOrders: 3,
+      boundary: squareWithHole,
+    },
+    sysActor
+  );
+
+  await geoAdminService.assignStoreToDeliveryArea(
+    { deliveryAreaId: mainArea.id, merchantId: merchantAId, priorityRank: 1 },
+    sysActor
+  );
+
+  // Verify PostGIS chk_geo_boundary_geom_valid rejects raw self-intersecting geometry at DB level (23514)
+  await assert.rejects(
+    () =>
+      freshPool.query(
+        `INSERT INTO geographic_boundary_versions (
+           delivery_area_id, version_number, geometry_type, geojson, geojson_sha256,
+           bbox_min_lng, bbox_min_lat, bbox_max_lng, bbox_max_lat,
+           centroid_lat, centroid_lng, vertex_count, area_sq_meters, geom
+         ) VALUES (
+           $1, 999, 'Polygon', '{}'::jsonb, 'deadbeef',
+           0, 0, 1, 1, 0.5, 0.5, 5, 100,
+           ST_Multi(ST_SetSRID(ST_GeomFromText('POLYGON((0 0, 1 1, 0 1, 1 0, 0 0))'), 4326))
+         )`,
+        [mainArea.id]
+      ),
+    (err: any) => err?.code === '23514'
+  );
+
+  // Verify immutability trigger on geographic_boundary_versions & geographic_audit_events
+  await assert.rejects(
+    () => freshPool.query(`UPDATE geographic_boundary_versions SET geojson_sha256 = 'tampered' WHERE id = $1`, [boundaryV1.id]),
+    /GEO_HISTORY_IMMUTABLE/i
+  );
+  await assert.rejects(
+    () => freshPool.query(`UPDATE geographic_audit_events SET event_type = 'TAMPERED'`),
+    /GEO_HISTORY_IMMUTABLE/i
+  );
+
+  // Verify adjacent edge-sharing area permitted by PostGIS ST_Touches, while overlapping active area rejected (409)
+  await geoAdminService.createDeliveryArea(
+    {
+      cityId: pgCity.id,
+      zoneId: pgZone.id,
+      code: 'PG16-AREA-ADJ',
+      name: 'PG16 Adjacent Edge Area',
+      status: 'ACTIVE',
+      priority: 20,
+      boundary: {
+        type: 'Polygon',
+        coordinates: [[[77.605, 12.895], [77.615, 12.895], [77.615, 12.905], [77.605, 12.905], [77.605, 12.895]]],
+      },
+    },
+    sysActor
+  );
+  await assert.rejects(
+    () =>
+      geoAdminService.createDeliveryArea(
+        {
+          cityId: pgCity.id,
+          zoneId: pgZone.id,
+          code: 'PG16-AREA-OVLP',
+          name: 'PG16 Overlap Reject',
+          status: 'ACTIVE',
+          allowOverlap: false,
+          boundary: {
+            type: 'Polygon',
+            coordinates: [[[77.602, 12.896], [77.608, 12.896], [77.608, 12.904], [77.602, 12.904], [77.602, 12.896]]],
+          },
+        },
+        sysActor
+      ),
+    (err: any) => err?.code === 'OVERLAPPING_DELIVERY_AREA' && err?.statusCode === 409
+  );
+
+  // Verify PostGIS ST_Covers edge/inside/hole/outside + geography ST_DistanceMeters accuracy
+  const insideSvc = await serviceabilityService.checkServiceability({
+    latitude: 12.901,
+    longitude: 77.601,
+    bypassCache: true,
+  });
+  assert.equal(insideSvc.serviceable, true);
+  assert.equal(insideSvc.snapshot.postgisVerified, true);
+  assert.ok((insideSvc.selectedStore?.distanceMeters || 0) > 100 && (insideSvc.selectedStore?.distanceMeters || 0) < 300);
+
+  const edgeSvc = await serviceabilityService.checkServiceability({
+    latitude: 12.900,
+    longitude: 77.595,
+    bypassCache: true,
+  });
+  assert.equal(edgeSvc.serviceable, true, 'PostGIS ST_Covers must treat exact polygon edge as inclusive');
+
+  const holeSvc = await serviceabilityService.checkServiceability({
+    latitude: 12.8985,
+    longitude: 77.5985,
+    bypassCache: true,
+  });
+  assert.equal(holeSvc.serviceable, false);
+  assert.equal(holeSvc.reasonCode, 'OUTSIDE_SERVICE_AREA');
+
+  // 3. Redis Catalog Version Cache Hit + Immediate Suspension Invalidation (No Stale Window)
+  const firstCached = await serviceabilityService.checkServiceability({ latitude: 12.901, longitude: 77.601 });
+  assert.equal(firstCached.serviceable, true);
+  const secondCached = await serviceabilityService.checkServiceability({ latitude: 12.901, longitude: 77.601 });
+  assert.equal(secondCached.cacheHit, true, 'Redis geo cache must serve repeated checks via versioned key');
+
+  await geoAdminService.transitionDeliveryAreaStatus(
+    mainArea.id,
+    { status: 'SUSPENDED', reason: 'PG16 Redis invalidation drill' },
+    sysActor
+  );
+  const postSuspendCheck = await serviceabilityService.checkServiceability({ latitude: 12.901, longitude: 77.601 });
+  assert.equal(postSuspendCheck.serviceable, false, 'Redis catalog version bump must immediately invalidate cached SERVICEABLE result');
+  assert.equal(postSuspendCheck.reasonCode, 'DELIVERY_AREA_INACTIVE');
+
+  // Reactivate mainArea for capacity & concurrency tests
+  await geoAdminService.transitionDeliveryAreaStatus(
+    mainArea.id,
+    { status: 'ACTIVE', reason: 'Resume for concurrency tests' },
+    sysActor
+  );
+
+  // 4. Real PG 16 Concurrency Races
+  // Race A: Capacity Concurrency Race (maxConcurrentOrders=3, 8 concurrent orders -> strictly <=3 succeed, 5 rejected)
+  const capRace = await Promise.allSettled(
+    Array.from({ length: 8 }, (_, idx) =>
+      orderService.createOrder({
+        userId: custRow.id,
+        merchantId: merchantAId,
+        items: [{ productId: prodRow.id, quantity: 1 }],
+        paymentMethod: 'Pay on Delivery',
+        placeOfSupplyStateCode: '29',
+        jobSite: { address: `PG16 Cap Site ${idx}`, latitude: 12.901, longitude: 77.601 },
+        idempotencyKey: `pg16_geo_cap_${idx}_${Date.now()}`,
+      })
+    )
+  );
+  const capSuccesses = capRace.filter((r) => r.status === 'fulfilled');
+  const capFailures = capRace.filter((r) => r.status === 'rejected');
+  assert.equal(capSuccesses.length, 3, `Exactly 3 orders must fit within maxConcurrentOrders=3 (got ${capSuccesses.length})`);
+  assert.equal(capFailures.length, 5, 'Remaining 5 concurrent orders must fail cleanly with DELIVERY_CAPACITY_EXHAUSTED');
+
+  // Race B: Optimistic Concurrency Conflict (two simultaneous PATCH calls with same expectedVersion)
+  const currentAreaVer = (await freshPool.query(`SELECT version FROM delivery_areas WHERE id = $1`, [mainArea.id])).rows[0].version;
+  const optRace = await Promise.allSettled([
+    geoAdminService.updateDeliveryArea(mainArea.id, { maxConcurrentOrders: 50, expectedVersion: Number(currentAreaVer) }, sysActor),
+    geoAdminService.updateDeliveryArea(mainArea.id, { maxConcurrentOrders: 60, expectedVersion: Number(currentAreaVer) }, sysActor),
+  ]);
+  assert.equal(optRace.filter((r) => r.status === 'fulfilled').length, 1);
+  assert.equal(optRace.filter((r) => r.status === 'rejected').length, 1);
+
+  // Race C: Mid-checkout boundary update & historical order snapshot immutability
+  const quoteBeforeShrink = await pricingEngine.calculate({
+    merchantId: merchantAId,
+    items: [{ productId: prodRow.id, quantity: 1 }],
+    customerLocation: { latitude: 12.901, longitude: 77.601 },
+    placeOfSupplyStateCode: '29',
+    userId: custRow.id,
+  });
+  // Place one order under V1 first to check immutability after V2
+  const historicalOrd = await orderService.createOrder({
+    userId: custRow.id,
+    merchantId: merchantAId,
+    items: [{ productId: prodRow.id, quantity: 1 }],
+    paymentMethod: 'Pay on Delivery',
+    placeOfSupplyStateCode: '29',
+    jobSite: { address: 'PG16 Historical V1', latitude: 12.901, longitude: 77.601 },
+    idempotencyKey: `pg16_hist_v1_${Date.now()}`,
+  });
+  assert.equal(historicalOrd.order.resolvedBoundaryVersionId, boundaryV1.id);
+
+  // Shrink boundary so (12.901, 77.601) is no longer covered
+  await geoAdminService.publishBoundaryVersion(
+    mainArea.id,
+    {
+      reason: 'PG16 Shrink boundary v2',
+      boundary: {
+        type: 'Polygon',
+        coordinates: [[[77.595, 12.895], [77.597, 12.895], [77.597, 12.897], [77.595, 12.897], [77.595, 12.895]]],
+      },
+    },
+    sysActor
+  );
+  await assert.rejects(
+    () =>
+      orderService.createOrder({
+        userId: custRow.id,
+        merchantId: merchantAId,
+        quoteId: quoteBeforeShrink.quoteId,
+        items: [{ productId: prodRow.id, quantity: 1 }],
+        paymentMethod: 'Pay on Delivery',
+        placeOfSupplyStateCode: '29',
+        jobSite: { address: 'PG16 Drift', latitude: 12.901, longitude: 77.601 },
+        idempotencyKey: `pg16_drift_${Date.now()}`,
+      }),
+    (err: any) => err?.code === 'OUTSIDE_SERVICE_AREA' || err?.code === 'SERVICEABILITY_CHANGED_REQUOTE_REQUIRED'
+  );
+  const histCheck = await freshPool.query(`SELECT resolved_boundary_version_id FROM orders WHERE id = $1`, [historicalOrd.order.id]);
+  assert.equal(histCheck.rows[0].resolved_boundary_version_id, boundaryV1.id, 'Existing PG16 order must keep v1 boundary version');
+
+  // 5. Spatial Indexing Verification (EXPLAIN ANALYZE) + 220-Polygon Latency Benchmark (p50/p95/p99 ms)
+  console.log('[PG16-16.5] Seeding 220 synthetic PG16-BENCH polygons & running PostGIS GiST EXPLAIN ANALYZE + p50/p95/p99 benchmark...');
+  const benchClient = await freshPool.connect();
+  const samplePoints: Array<{ lat: number; lng: number }> = [];
+  try {
+    await benchClient.query('BEGIN');
+    for (let idx = 0; idx < 220; idx++) {
+      const row = Math.floor(idx / 20);
+      const col = idx % 20;
+      const minLng = Number((78.0 + col * 0.02).toFixed(4));
+      const minLat = Number((13.0 + row * 0.02).toFixed(4));
+      const maxLng = Number((minLng + 0.015).toFixed(4));
+      const maxLat = Number((minLat + 0.015).toFixed(4));
+      const centerLat = Number(((minLat + maxLat) / 2).toFixed(4));
+      const centerLng = Number(((minLng + maxLng) / 2).toFixed(4));
+      samplePoints.push({ lat: centerLat, lng: centerLng });
+
+      const polyJson = JSON.stringify({
+        type: 'MultiPolygon',
+        coordinates: [[[[minLng, minLat], [maxLng, minLat], [maxLng, maxLat], [minLng, maxLat], [minLng, minLat]]]],
+      });
+      const areaRes = await benchClient.query<{ id: string }>(
+        `INSERT INTO delivery_areas (
+           city_id, zone_id, code, name, status, priority, allow_overlap,
+           bbox_min_lat, bbox_min_lng, bbox_max_lat, bbox_max_lng
+         ) VALUES ($1, $2, $3, $4, 'ACTIVE', 100, FALSE, $5, $6, $7, $8)
+         RETURNING id`,
+        [pgCity.id, pgZone.id, `PG16-BENCH-${idx}`, `PG16 Bench Area ${idx}`, minLat, minLng, maxLat, maxLng]
+      );
+      const daId = areaRes.rows[0].id;
+      const bvRes = await benchClient.query<{ id: string }>(
+        `INSERT INTO geographic_boundary_versions (
+           delivery_area_id, version_number, geometry_type, geojson, geojson_sha256,
+           bbox_min_lng, bbox_min_lat, bbox_max_lng, bbox_max_lat,
+           centroid_lat, centroid_lng, vertex_count, area_sq_meters,
+           geom, geog, centroid_geog
+         ) VALUES (
+           $1, 1, 'MultiPolygon', $2::jsonb, $3,
+           $4, $5, $6, $7, $8, $9, 5, 2500000,
+           ST_Multi(ST_SetSRID(ST_GeomFromGeoJSON($2), 4326)),
+           ST_Multi(ST_SetSRID(ST_GeomFromGeoJSON($2), 4326))::geography,
+           ST_Centroid(ST_Multi(ST_SetSRID(ST_GeomFromGeoJSON($2), 4326)))::geography
+         )
+         RETURNING id`,
+        [daId, polyJson, crypto.createHash('sha256').update(polyJson).digest('hex'), minLng, minLat, maxLng, maxLat, centerLat, centerLng]
+      );
+      await benchClient.query(`UPDATE delivery_areas SET active_boundary_version_id = $1 WHERE id = $2`, [bvRes.rows[0].id, daId]);
+      await benchClient.query(
+        `INSERT INTO store_delivery_area_assignments (delivery_area_id, merchant_id, priority_rank, status)
+         VALUES ($1, $2, 1, 'ACTIVE')`,
+        [daId, merchantAId]
+      );
+    }
+    await benchClient.query('COMMIT');
+  } catch (err) {
+    await benchClient.query('ROLLBACK');
+    throw err;
+  } finally {
+    benchClient.release();
+  }
+
+  await freshPool.query(`ANALYZE geographic_boundary_versions`);
+  await freshPool.query(`ANALYZE delivery_areas`);
+
+  // Verify EXPLAIN ANALYZE leverages GiST index idx_geo_boundary_versions_geom_gist
+  const explainClient = await freshPool.connect();
+  try {
+    await explainClient.query('BEGIN');
+    await explainClient.query('SET LOCAL enable_seqscan = off');
+    const explainRes = await explainClient.query(
+      `EXPLAIN (ANALYZE, FORMAT JSON)
+       SELECT da.id, da.code
+         FROM delivery_areas da
+         JOIN geographic_boundary_versions gbv ON gbv.id = da.active_boundary_version_id
+        WHERE gbv.geom IS NOT NULL
+          AND ST_Covers(gbv.geom, ST_SetSRID(ST_MakePoint($2, $1), 4326))`,
+      [samplePoints[50].lat, samplePoints[50].lng]
+    );
+    await explainClient.query('ROLLBACK');
+    const planText = JSON.stringify(explainRes.rows[0]);
+    assert.ok(planText.includes('idx_geo_boundary_versions_geom_gist'), `Expected GiST index idx_geo_boundary_versions_geom_gist in plan, got: ${planText.slice(0, 400)}`);
+    const execTimeMs = explainRes.rows[0]?.['QUERY PLAN']?.[0]?.['Execution Time'];
+    console.log(`[PG16-16.5] PostGIS GiST EXPLAIN ANALYZE verified (Execution Time: ${execTimeMs} ms)`);
+  } finally {
+    explainClient.release();
+  }
+
+  // Run 120 concurrent serviceability checks (uncached PostGIS path) & compute p50 / p95 / p99
+  const latenciesMs: number[] = [];
+  const totalBenchCalls = 120;
+  const concurrency = 12;
+  for (let offset = 0; offset < totalBenchCalls; offset += concurrency) {
+    const batch = Array.from({ length: Math.min(concurrency, totalBenchCalls - offset) }, async (_, j) => {
+      const pt = samplePoints[(offset + j) % samplePoints.length];
+      const t0 = performance.now();
+      const chk = await serviceabilityService.checkServiceability({
+        latitude: pt.lat,
+        longitude: pt.lng,
+        bypassCache: true,
+      });
+      const elapsed = performance.now() - t0;
+      assert.equal(chk.serviceable, true);
+      latenciesMs.push(elapsed);
+    });
+    await Promise.all(batch);
+  }
+  latenciesMs.sort((a, b) => a - b);
+  const pct = (p: number) => latenciesMs[Math.min(latenciesMs.length - 1, Math.floor((p / 100) * latenciesMs.length))];
+  const p50 = Number(pct(50).toFixed(2));
+  const p95 = Number(pct(95).toFixed(2));
+  const p99 = Number(pct(99).toFixed(2));
+  console.log(`[PG16-16.5 BENCHMARK] 220 active polygons / 120 concurrent PostGIS checks -> p50=${p50}ms, p95=${p95}ms, p99=${p99}ms`);
+  assert.ok(p95 < 250, `Expected uncached p95 PostGIS serviceability < 250ms, got ${p95}ms`);
+
+  console.log('✓ [PG16-16.5] Real PostGIS, GiST index, concurrency races, historical immutability & Redis cache checks passed.');
 }
 
 async function runSuite(): Promise<void> {
