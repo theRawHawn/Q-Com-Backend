@@ -141,6 +141,44 @@ jobs:
                 console.log('CONTAINER_ESM_AND_IOREDIS_OK');
               });
           "
+          docker run -d --name qcom-backend-ci-boot --network host \
+            -e PORT=4099 \
+            -e NODE_ENV=production \
+            -e DEPLOYMENT_STAGE=staging \
+            -e DATABASE_URL="postgres://qcom_user:qcom_password@127.0.0.1:5432/qcom_test" \
+            -e DATABASE_POOL_URL="postgres://qcom_user:qcom_password@127.0.0.1:5432/qcom_test" \
+            -e DATABASE_MIGRATION_URL="postgres://qcom_migrator:StrongMigPass1234@127.0.0.1:5432/qcom_test" \
+            -e DATABASE_REPORTING_URL="postgres://qcom_readonly:StrongRoPass1234@127.0.0.1:5432/qcom_test" \
+            -e DATABASE_SSL_MODE=disable \
+            -e REDIS_URL="redis://127.0.0.1:6379" \
+            -e JWT_SECRET="staging_ci_jwt_secret_minimum_32_characters_01" \
+            -e JWT_ACCESS_SECRET="staging_ci_access_secret_minimum_32_chars_02" \
+            -e JWT_REFRESH_SECRET="staging_ci_refresh_secret_minimum_32_chars_03" \
+            -e PAYMENT_MODE=none \
+            -e COD_ONLY_MODE=true \
+            -e TELEPHONY_MODE=twilio \
+            -e CORS_ALLOWED_ORIGINS="https://stg.qcom.example" \
+            -e PAYMENT_WEBHOOK_SECRET="staging_webhook_secret_min_32_characters_04" \
+            -e PAYMENT_SECRET="staging_payment_secret_min_32_characters_05" \
+            qcom-backend:ci-check
+          for i in $(seq 1 25); do
+            if curl -fsS http://127.0.0.1:4099/health/ready > /tmp/container_health.json 2>/dev/null; then
+              echo "CONTAINER_READY_OK: $(cat /tmp/container_health.json)"
+              break
+            fi
+            if [ "$i" -eq 25 ]; then
+              docker logs qcom-backend-ci-boot || true
+              docker rm -f qcom-backend-ci-boot || true
+              exit 1
+            fi
+            sleep 1
+          done
+          docker stop -t 15 qcom-backend-ci-boot
+          EXIT_CODE="$(docker inspect qcom-backend-ci-boot --format '{{.State.ExitCode}}')"
+          echo "CONTAINER_GRACEFUL_SHUTDOWN_EXIT_CODE=$EXIT_CODE"
+          docker logs qcom-backend-ci-boot
+          docker rm qcom-backend-ci-boot
+          test "$EXIT_CODE" = "0"
           docker rmi qcom-backend:ci-check || true
 
   real-services-integration:

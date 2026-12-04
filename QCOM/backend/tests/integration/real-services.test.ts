@@ -3996,6 +3996,8 @@ async function runSprint16_6RealPostgresPostgisMultiInstanceChecks(ctx: {
   await applyPostMigrationRoleGrants(freshPool);
   const sharedRuntimeUrl = buildRoleConnectionUrl(adminUrl.toString(), 'qcom_app_runtime', multiPw.appRuntimePassword, freshName);
   const sharedJwtSecret = process.env.JWT_SECRET || 'qcom_ci_test_jwt_secret_token_1234567890';
+  process.env.JWT_SECRET = sharedJwtSecret;
+  process.env.JWT_ACCESS_SECRET = sharedJwtSecret;
 
   const spawnHttpWorker = async (): Promise<{ child: import('node:child_process').ChildProcess; baseUrl: string }> => {
     const child = fork(scriptPath, [], {
@@ -4034,17 +4036,37 @@ async function runSprint16_6RealPostgresPostgisMultiInstanceChecks(ctx: {
     }
   };
 
+  const custRolesExisting = await freshPool.query(
+    `SELECT r.code FROM user_roles ur JOIN roles r ON r.id = ur.role_id WHERE ur.user_id = $1`,
+    [custId]
+  );
+  assert.ok(
+    !custRolesExisting.rows.some((r: any) => r.code === 'SUPER_ADMIN'),
+    'Customer identity used in multi-instance RBAC tests must not hold SUPER_ADMIN'
+  );
+  const miAdminId = crypto.randomUUID();
+  await freshPool.query(
+    `INSERT INTO users (id, phone, name, email, is_phone_verified) VALUES ($1, $2, 'PG16 MultiInst Admin', $3, TRUE)`,
+    [miAdminId, `+9199${Math.floor(10000000 + Math.random() * 89999999)}`, `pg16_mi_admin_${Date.now()}@qcom.local`]
+  );
   const adminRoleRow = (await freshPool.query(`SELECT id FROM roles WHERE code = 'SUPER_ADMIN' LIMIT 1`)).rows[0];
-  await freshPool.query(`INSERT INTO user_roles (user_id, role_id) VALUES ($1, $2) ON CONFLICT DO NOTHING`, [custId, adminRoleRow.id]);
-  const sharedSess = (
+  await freshPool.query(`INSERT INTO user_roles (user_id, role_id) VALUES ($1, $2) ON CONFLICT DO NOTHING`, [miAdminId, adminRoleRow.id]);
+  const adminSess = (
+    await freshPool.query(
+      `INSERT INTO auth_sessions (user_id, token_version, status, expires_at)
+       VALUES ($1, 1, 'ACTIVE', NOW() + INTERVAL '2 hours') RETURNING id`,
+      [miAdminId]
+    )
+  ).rows[0].id as string;
+  const custSess = (
     await freshPool.query(
       `INSERT INTO auth_sessions (user_id, token_version, status, expires_at)
        VALUES ($1, 1, 'ACTIVE', NOW() + INTERVAL '2 hours') RETURNING id`,
       [custId]
     )
   ).rows[0].id as string;
-  const adminToken = signAccessToken({ sub: custId, session_id: sharedSess, token_version: 1, roles: ['SUPER_ADMIN'] });
-  const custToken = signAccessToken({ sub: custId, session_id: sharedSess, token_version: 1, roles: ['CUSTOMER'] });
+  const adminToken = signAccessToken({ sub: miAdminId, session_id: adminSess, token_version: 1, roles: ['SUPER_ADMIN'] }, sharedJwtSecret);
+  const custToken = signAccessToken({ sub: custId, session_id: custSess, token_version: 1, roles: ['CUSTOMER'] }, sharedJwtSecret);
 
   let workerA = await spawnHttpWorker();
   let workerB = await spawnHttpWorker();
@@ -4304,11 +4326,20 @@ async function runSprint16_6RealPostgresPostgisMultiInstanceChecks(ctx: {
       { status: 'ACTIVE' }
     );
 
-    // 8H: Delete Redis geo:catalog_version while Process A & Process B stay alive -> immediate clean recovery & stale fence
+    // 8H + 8I: Delete geo:catalog_version AND simulate full Redis ephemeral wipe (FLUSHALL) while Process A & B stay alive
     const redisCli = await waitForRealRedis(redisModule);
+    const verBeforeRestart = Number((await redisCli.get('geo:catalog_version')) || '1');
     await redisCli.del('geo:catalog_version');
     const postDelCheckA = await postJson(workerA.baseUrl, '/api/v1/serviceability/check', custToken, { latitude: 14.305, longitude: 79.305 });
     assert.equal(postDelCheckA.data.serviceable, true, 'Multi-instance serviceability recovers cleanly after Redis geo:catalog_version loss');
+    const verAfterDel = Number((await redisCli.get('geo:catalog_version')) || '0');
+    assert.ok(verAfterDel > verBeforeRestart, 'Monotonic epoch re-seed after catalog_version deletion must exceed prior version');
+
+    await redisCli.flushall();
+    const postFlushCheckB = await postJson(workerB.baseUrl, '/api/v1/serviceability/check', custToken, { latitude: 14.305, longitude: 79.305 });
+    assert.equal(postFlushCheckB.data.serviceable, true, 'Multi-instance serviceability must recover after Redis FLUSHALL / restart wipe');
+    const verAfterFlush = Number((await redisCli.get('geo:catalog_version')) || '0');
+    assert.ok(verAfterFlush > verBeforeRestart, 'Post-flush re-seeded geo:catalog_version must remain strictly higher than pre-restart versions');
 
     // Section 3 on Real PG16 + 2 Processes: DELETE /api/admin/sellers/:id (403, 400, 404, SUSPENDED, geo reject, reactivate)
     assert.equal((await reqJson(workerA.baseUrl, 'DELETE', `/api/admin/sellers/${merchantId}`, custToken)).status, 403);
