@@ -28,10 +28,10 @@
    ```bash
    npm --prefix QCOM/backend test
    ```
-   All test suites (66 suites + real PG16/PostGIS 3.4/Redis 7.0.15 concurrency & multi-instance integration harness + container build check) must pass with a 100% success rate.
+   All test suites (66 suites + real PG16/PostGIS 3.4/Redis 7.0.15 concurrency & multi-instance integration harness + live container build/boot/graceful shutdown check; baseline verified green in CI Run `47388950173`) must pass with a 100% success rate.
 2. **Database Migrations:**  
    Always write sequential forward-only migration files in `QCOM/backend/migrations/` using advisory locking (`42424242`). Never mutate historical migration files (`001`–`036`) directly.
 3. **Compiling the Applet:**  
    Verify root compilation using `compile_applet` before completing turns.
 4. **Documentation Sync:**  
-   When modifying APIs, tables, or security behavior, update the respective canonical documentation (`DATABASE.md`, `API.md`, `AUTH.md`, `SECURITY.md`, `DEPLOYMENT.md`, and `runbooks/*`).
+   When modifying APIs, tables, or security behavior, update the respective canonical documentation (`DATABASE.md`, `API.md`, `AUTH.md`, `SECURITY.md`, `DEPLOYMENT.md`, `TESTING.md`, `PLAN.md`, and `runbooks/*`).

@@ -27,6 +27,7 @@ Production **MUST NOT** run API traffic under a database owner, migrator, or sup
    ```bash
    docker build -f QCOM/backend/Dockerfile -t qcom-backend:<tag> QCOM/backend
    ```
+   Verified in CI Run `47388950173` (Job `145236790118`): runs as `node`, bundles `36` migrations + ESM `dist/`, answers `200 READY` on `GET /health/ready`, and exits `0` on `SIGTERM` drain.
 2. API containers (`node dist/src/server.js`) **never** execute schema migrations automatically during boot.
 3. On a fresh database (where `postgis` is not yet installed and `PUBLIC` lacks `CREATE` on `public`), run `prepareMigratorSchemaAndExtensions()` / `provision-db-roles.ts` as DB superuser/admin first so `CREATE EXTENSION IF NOT EXISTS "postgis"` (`>= 3.4`) and `schema public` ownership are granted before `NOSUPERUSER` `qcom_migrator` executes migrations `001–036`:
    ```bash
@@ -45,7 +46,7 @@ Production **MUST NOT** run API traffic under a database owner, migrator, or sup
 ## 3. Backup, WAL Archiving, PITR & RPO/RTO Targets
 - **Logical Custom Dumps:** Use `scripts/backup-postgres.sh` (`QCOM_BACKUP_DIR`) + `scripts/restore-postgres.sh <dump> <target_db_url>` (`pg_dump --format=custom` + SHA-256 checksum verification + clean DB restore `--no-owner --no-privileges --clean --if-exists --exit-on-error`).
 - **Staging Continuous WAL Archiving:** `docker-compose.staging.yml` configures `wal_level=replica`, `archive_mode=on`, `archive_timeout=60`, archiving WAL segments to `staging_pg_wal_archive`.
-- **Isolated Container WAL + PITR Harness:** `npx tsx QCOM/backend/scripts/pitr-verify.ts` proves `pg_basebackup`, `pg_stat_archiver` WAL flushing, and sub-second timestamp recovery cutoff exclusion on ephemeral PostgreSQL 16.6 containers.
+- **Isolated Container WAL + PITR Harness:** `npx tsx QCOM/backend/scripts/pitr-verify.ts` proves `pg_basebackup`, `pg_stat_archiver` WAL flushing, and sub-second timestamp recovery cutoff exclusion on ephemeral PostgreSQL 16 containers (verified on `PostgreSQL 16.4` in CI Run `47388950173`, Job `145236788830`).
 - **RPO / RTO Boundaries:** Architectural targets are RPO <= 60s (`archive_timeout=60`) and RTO <= 15m (PITR) / 30m (logical restore), with `0` financial RPO on Redis loss (PG authoritative). **Cloud PITR is not provisioned in-repo** — live production requires managed cloud automated daily backups + off-region encrypted WAL archiving to object storage (`Object Lock`) + scheduled weekly non-prod restore drills (`Runbook 07`, `Runbook 08`, `Runbook 12`).
 
 ---
@@ -72,7 +73,7 @@ Production **MUST NOT** run API traffic under a database owner, migrator, or sup
 ## 6. Rollback & Pre-Cutover Production Readiness Checklist
 
 - Before rolling back application code, confirm whether any forward migration altered schema destructively (QCOM migrations `001–036` are strictly additive/forward-only). Restore from the pre-migration snapshot/PITR timestamp (`Runbook 08` / `Runbook 12`) if schema rollback is required.
-- Live production cutover prerequisites (current status: **STAGING ONLY until satisfied**):
+- Live production cutover prerequisites (current status: **Gate A — APPROVED FOR STAGING** after CI Run `47388950173`; **Cloud Staging & Production Deployment Not Yet Executed**, staging/live production blocked until satisfied):
   1. Managed PostgreSQL 16 Multi-AZ with PostGIS (`>= 3.4` pre-authorized/installed by DB admin before `qcom_migrator` runs `035–036`), `NOSUPERUSER` separated roles (`qcom_migrator`, `qcom_app_runtime`, `qcom_readonly`), `DATABASE_SSL_REJECT_UNAUTHORIZED=true`, automated daily snapshots, and off-region encrypted WAL PITR.
   2. Managed Redis HA Cluster (`>= 7.0.15`) over `rediss://` with auth enabled.
   3. External alert sink provisioned (`ALERT_WEBHOOK_URL` + `ALERT_WEBHOOK_SECRET`) + on-call paging verified live.

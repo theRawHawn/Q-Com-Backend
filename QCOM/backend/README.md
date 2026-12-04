@@ -65,7 +65,9 @@ npm --prefix QCOM/backend run db:seed
 npm --prefix QCOM/backend run dev
 ```
 
-### 5. Running the Complete Automated Test Suite (66 Suites)
+### 5. Running the Complete Automated Test Suite (66 Suites + Real-Service Integration)
 ```bash
 npm --prefix QCOM/backend test
+npm --prefix QCOM/backend run test:integration:real-services
 ```
+Verified end-to-end against real `PostgreSQL 16.4` (`PostGIS 3.4.3`), `Redis 7.0.15`, multi-instance Express workers, and the non-root production `Dockerfile` container in GitHub Actions CI Run `47388950173`.

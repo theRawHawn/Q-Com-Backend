@@ -106,6 +106,8 @@ All `/api/admin/*` endpoints require valid JWT `Authorization: Bearer <token>`; 
 | `/admin/orders` | GET | Ops / Admin / Finance Admin | Real-time global order monitor |
 | `/admin/riders` | GET | Ops / Admin / Finance Admin | Fleet monitor and cash collection balances |
 | `/admin/sellers` | GET | Ops / Admin | Seller KYC and GSTIN compliance |
+| `/admin/sellers/:id` | DELETE | `SELLER_OPS_ROLES` | Soft-deactivates seller within schema lifecycle (`status='SUSPENDED'`, `is_online=FALSE`, `is_paused=TRUE`, `400 INVALID_ID` / `404 SELLER_NOT_FOUND`), preserving historical orders/invoices/ledgers, recording `SELLER_DEACTIVATED` audit, and bumping `geo:catalog_version` |
+| `/admin/sellers/:id/approve`, `suspend`, `reactivate` | POST | `SELLER_OPS_ROLES` | Transactional merchant lifecycle transitions (`400 INVALID_ID` / `404`), audit-logged with `oldState`/`newState` and geo cache bump |
 | `/admin/settlements` | GET | Admin / Finance / Ops | Payout reconciliations and statutory withholding |
 | `/admin/refunds` | GET | Admin / Finance / Ops | Customer refund status queue (`refunds` ledger) |
 | `/admin/customers` & `PATCH /status` & `POST /reset-session` | GET/PATCH/POST | Ops / Admin (`adminSensitiveRateLimiter` on mutations) | Lists customers, suspends accounts (`is_suspended` + HTTP/Refresh/WS revocation), or revokes active sessions |

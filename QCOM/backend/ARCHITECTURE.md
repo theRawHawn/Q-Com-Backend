@@ -98,7 +98,7 @@ graph TD
 
 ## 4. Multi-Instance & Scaling Strategy
 
-- **Stateless HTTP Layer & Graceful Drain:** Backend instances run statelessly behind a standard load balancer. On `SIGTERM`/`SIGINT`, `metricsService.setShuttingDown(true)` immediately flips `GET /ready` to `503 DRAINING` (while `/health/live` stays `200 OK`), followed by draining HTTP keep-alive/in-flight requests (`SHUTDOWN_DRAIN_TIMEOUT_MS`), stopping timers/workers/outbox relayer, closing WebSockets, and ending PG/Redis pools cleanly.
+- **Stateless HTTP Layer & Graceful Drain:** Backend instances run statelessly behind a standard load balancer. On `SIGTERM`/`SIGINT`, `metricsService.setShuttingDown(true)` immediately flips `GET /ready` to `503 DRAINING` (while `/health/live` stays `200 OK`), followed by draining HTTP keep-alive/in-flight requests (`SHUTDOWN_DRAIN_TIMEOUT_MS`), stopping timers/workers/outbox relayer, closing WebSockets, and ending PG/Redis pools cleanly (verified live in standalone `Dockerfile` container boot/shutdown check, CI Run `47388950173`, Job `145236790118`).
 - **Distributed Lock Management:** PostgreSQL advisory locks (`pg_advisory_lock`) and leasing tables prevent concurrent worker conflicts across instances.
 - **Redis Pub/Sub Backplane:** Multi-instance WebSocket broadcasting uses Redis Pub/Sub (`qcom:ws:broadcast`) both for real-time order telemetry and cross-instance `SESSION_REVOKED` / `USER_LOGOUT_ALL` WebSocket disconnect propagation.
 - **Related Specifications:** See [SECURITY.md](./SECURITY.md) and [DEPLOYMENT.md](./DEPLOYMENT.md).
