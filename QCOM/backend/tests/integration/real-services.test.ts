@@ -4597,60 +4597,83 @@ async function runSprint16_6RealPostgresPostgisMultiInstanceChecks(ctx: {
     const client = await freshPool.connect();
     try {
       await client.query('BEGIN');
-      await client.query(
-        `WITH batch AS (
-           SELECT * FROM unnest(
-             $1::text[], $2::text[],
-             $3::double precision[], $4::double precision[], $5::double precision[], $6::double precision[],
-             $7::text[], $8::text[], $9::double precision[], $10::double precision[]
-           ) AS t(code, name, min_lat, min_lng, max_lat, max_lng, gj_text, sha, clat, clng)
-         ),
-         ins_areas AS (
-           INSERT INTO delivery_areas (
-             city_id, zone_id, code, name, status, priority, allow_overlap,
-             bbox_min_lat, bbox_min_lng, bbox_max_lat, bbox_max_lng
-           )
-           SELECT $11, $12, code, name, 'ACTIVE', 100, FALSE, min_lat, min_lng, max_lat, max_lng
-             FROM batch
-           RETURNING id, code
-         ),
-         ins_bvs AS (
-           INSERT INTO geographic_boundary_versions (
-             delivery_area_id, version_number, geometry_type, geojson, geojson_sha256,
-             bbox_min_lng, bbox_min_lat, bbox_max_lng, bbox_max_lat,
-             centroid_lat, centroid_lng, vertex_count, area_sq_meters,
-             geom, geog, centroid_geog
-           )
-           SELECT ia.id, 1, 'MultiPolygon', b.gj_text::jsonb, b.sha,
-                  b.min_lng, b.min_lat, b.max_lng, b.max_lat,
-                  b.clat, b.clng, 5, 2500000,
-                  ST_Multi(ST_SetSRID(ST_GeomFromGeoJSON(b.gj_text), 4326)),
-                  ST_Multi(ST_SetSRID(ST_GeomFromGeoJSON(b.gj_text), 4326))::geography,
-                  ST_Centroid(ST_Multi(ST_SetSRID(ST_GeomFromGeoJSON(b.gj_text), 4326)))::geography
-             FROM batch b
-             JOIN ins_areas ia ON ia.code = b.code
-           RETURNING id, delivery_area_id
-         ),
-         upd_areas AS (
-           UPDATE delivery_areas da
-              SET active_boundary_version_id = ib.id
-             FROM ins_bvs ib
-            WHERE da.id = ib.delivery_area_id
+      const insAreasRes = await client.query<{ id: string; code: string }>(
+        `INSERT INTO delivery_areas (
+           city_id, zone_id, code, name, status, priority, allow_overlap,
+           bbox_min_lat, bbox_min_lng, bbox_max_lat, bbox_max_lng
          )
-         INSERT INTO store_delivery_area_assignments (delivery_area_id, merchant_id, priority_rank, max_delivery_distance_meters, status)
-         SELECT delivery_area_id, $13, 1, 1000000, 'ACTIVE'
-           FROM ins_bvs`,
-        [codes, names, minLats, minLngs, maxLats, maxLngs, geojsons, hashes, cLats, cLngs, s166City.id, s166Zone.id, merchantId]
+         SELECT $1, $2, t.code, t.name, 'ACTIVE', 100, FALSE, t.min_lat, t.min_lng, t.max_lat, t.max_lng
+           FROM unnest(
+             $3::text[], $4::text[],
+             $5::double precision[], $6::double precision[], $7::double precision[], $8::double precision[]
+           ) AS t(code, name, min_lat, min_lng, max_lat, max_lng)
+         RETURNING id, code`,
+        [s166City.id, s166Zone.id, codes, names, minLats, minLngs, maxLats, maxLngs]
       );
+      assert.equal(insAreasRes.rowCount, count, `Expected ${count} synthetic delivery_areas inserted`);
+
+      const codeToAreaId = new Map<string, string>(insAreasRes.rows.map((r) => [r.code, r.id]));
+      const areaIds = codes.map((c) => {
+        const id = codeToAreaId.get(c);
+        if (!id) throw new Error(`Missing inserted delivery_area id for code ${c}`);
+        return id;
+      });
+
+      const insBvsRes = await client.query<{ id: string; delivery_area_id: string }>(
+        `INSERT INTO geographic_boundary_versions (
+           delivery_area_id, version_number, geojson, geom, geog, source_type,
+           centroid_lat, centroid_lng, area_sq_km, geojson_sha256, change_reason
+         )
+         SELECT
+           t.area_id, 1, t.gj::jsonb,
+           ST_Multi(ST_SetSRID(ST_MakeEnvelope(t.min_lng, t.min_lat, t.max_lng, t.max_lat, 4326), 4326)),
+           ST_Multi(ST_SetSRID(ST_MakeEnvelope(t.min_lng, t.min_lat, t.max_lng, t.max_lat, 4326), 4326))::geography,
+           'GEOJSON_PASTE',
+           t.c_lat, t.c_lng, 2.5, t.h, 'Sprint 16.6 PG16 scale benchmark'
+         FROM unnest(
+           $1::uuid[], $2::text[], $3::double precision[], $4::double precision[],
+           $5::double precision[], $6::double precision[], $7::double precision[], $8::double precision[], $9::text[]
+         ) AS t(area_id, gj, min_lng, min_lat, max_lng, max_lat, c_lat, c_lng, h)
+         RETURNING id, delivery_area_id`,
+        [areaIds, geojsons, minLngs, minLats, maxLngs, maxLats, cLats, cLngs, hashes]
+      );
+      assert.equal(insBvsRes.rowCount, count, `Expected ${count} synthetic geographic_boundary_versions inserted`);
+
+      const bvAreaIds = insBvsRes.rows.map((r) => r.delivery_area_id);
+      const bvIds = insBvsRes.rows.map((r) => r.id);
+      const updAreasRes = await client.query(
+        `UPDATE delivery_areas da
+            SET active_boundary_version_id = v.bv_id
+           FROM unnest($1::uuid[], $2::uuid[]) AS v(area_id, bv_id)
+          WHERE da.id = v.area_id`,
+        [bvAreaIds, bvIds]
+      );
+      assert.equal(updAreasRes.rowCount, count, `Expected ${count} synthetic delivery_areas updated with active_boundary_version_id`);
+
+      const insSdaaRes = await client.query(
+        `INSERT INTO store_delivery_area_assignments (
+           delivery_area_id, merchant_id, priority_rank, max_delivery_distance_meters, status
+         )
+         SELECT v.area_id, $2, 1, 2000000, 'ACTIVE'
+           FROM unnest($1::uuid[]) AS v(area_id)`,
+        [areaIds, merchantId]
+      );
+      assert.equal(insSdaaRes.rowCount, count, `Expected ${count} synthetic store_delivery_area_assignments inserted`);
+
       await client.query('COMMIT');
     } catch (err) {
-      await client.query('ROLLBACK');
+      await client.query('ROLLBACK').catch(() => {});
       throw err;
     } finally {
       client.release();
     }
     return pts;
   };
+
+  await freshPool.query(
+    `UPDATE merchants SET status = 'ACTIVE', is_online = TRUE, is_paused = FALSE, pause_reason = NULL WHERE id = $1`,
+    [merchantId]
+  );
 
   let scaleOffset = 0;
   for (const targetCount of [220, 1000, 10000]) {
@@ -4730,7 +4753,11 @@ async function runSprint16_6RealPostgresPostgisMultiInstanceChecks(ctx: {
             bypassCache: true,
           });
           benchLatencies.push(performance.now() - t0);
-          assert.equal(res.serviceable, true, `Scale ${targetCount} point (${p.lat}, ${p.lng}) must be serviceable`);
+          assert.equal(
+            res.serviceable,
+            true,
+            `Scale ${targetCount} point (${p.lat}, ${p.lng}) must be serviceable (reasonCode=${res.reasonCode}, message=${res.message}, area=${res.deliveryArea?.code}, stores=${JSON.stringify(res.candidateStores)})`
+          );
         })
       );
     }
