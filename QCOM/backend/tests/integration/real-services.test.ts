@@ -4621,15 +4621,16 @@ async function runSprint16_6RealPostgresPostgisMultiInstanceChecks(ctx: {
 
       const insBvsRes = await client.query<{ id: string; delivery_area_id: string }>(
         `INSERT INTO geographic_boundary_versions (
-           delivery_area_id, version_number, geojson, geom, geog, source_type,
-           centroid_lat, centroid_lng, area_sq_km, geojson_sha256, change_reason
+           delivery_area_id, version_number, geometry_type, geojson, geom, geog,
+           bbox_min_lng, bbox_min_lat, bbox_max_lng, bbox_max_lat,
+           centroid_lat, centroid_lng, vertex_count, area_sq_meters, geojson_sha256, change_reason
          )
          SELECT
-           t.area_id, 1, t.gj::jsonb,
+           t.area_id, 1, 'MultiPolygon', t.gj::jsonb,
            ST_Multi(ST_SetSRID(ST_MakeEnvelope(t.min_lng, t.min_lat, t.max_lng, t.max_lat, 4326), 4326)),
            ST_Multi(ST_SetSRID(ST_MakeEnvelope(t.min_lng, t.min_lat, t.max_lng, t.max_lat, 4326), 4326))::geography,
-           'GEOJSON_PASTE',
-           t.c_lat, t.c_lng, 2.5, t.h, 'Sprint 16.6 PG16 scale benchmark'
+           t.min_lng, t.min_lat, t.max_lng, t.max_lat,
+           t.c_lat, t.c_lng, 5, 2500000, t.h, 'Sprint 16.6 PG16 scale benchmark'
          FROM unnest(
            $1::uuid[], $2::text[], $3::double precision[], $4::double precision[],
            $5::double precision[], $6::double precision[], $7::double precision[], $8::double precision[], $9::text[]
