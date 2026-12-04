@@ -8,6 +8,7 @@ import {
 } from './geoAdminService.js';
 import {
   getCachedServiceability,
+  getGeoCatalogVersion,
   setCachedServiceability,
 } from './geoCache.js';
 import {
@@ -297,12 +298,44 @@ export class ServiceabilityService {
     requestedMerchantId?: string;
     requestedStoreId?: string;
     items?: Array<{ productId: string; quantity: number }>;
+    lockRows?: boolean;
   }): Promise<{
     selectedStore: CandidateStoreOption | null;
     candidateStores: CandidateStoreOption[];
     rejectionReason?: string;
+    hasTransientCapacityRejection?: boolean;
   }> {
     const { runner, areaRow, lat, lng, hasPostGis } = params;
+
+    if (params.lockRows) {
+      // Deterministic lock order: store_delivery_area_assignments (FOR SHARE) -> merchants (FOR SHARE / FOR NO KEY UPDATE)
+      const sdaaLockRes = await runner.query(
+        `SELECT merchant_id, max_active_orders_override
+           FROM store_delivery_area_assignments
+          WHERE delivery_area_id = $1
+            AND status = 'ACTIVE'
+          ORDER BY merchant_id ASC
+          FOR SHARE`,
+        [areaRow.id]
+      );
+      if (sdaaLockRes.rows.length > 0) {
+        const distinctMerchantIds = Array.from(
+          new Set(sdaaLockRes.rows.map((r: any) => String(r.merchant_id)))
+        ).sort();
+        const needsCapSerialize = sdaaLockRes.rows.some(
+          (r: any) => r.max_active_orders_override !== null && r.max_active_orders_override !== undefined
+        );
+        const merchantLockMode = needsCapSerialize ? 'FOR NO KEY UPDATE' : 'FOR SHARE';
+        await runner.query(
+          `SELECT id
+             FROM merchants
+            WHERE id = ANY($1::uuid[])
+            ORDER BY id ASC
+            ${merchantLockMode}`,
+          [distinctMerchantIds]
+        );
+      }
+    }
 
     const distanceExpr = hasPostGis
       ? `CASE
@@ -345,21 +378,43 @@ export class ServiceabilityService {
 
     // Preload active orders count for candidates with max_active_orders_override
     const activeOrdersByMerchant = new Map<string, number>();
-    const hasStoreCap = storeRes.rows.some((r: any) => r.max_active_orders_override !== null && r.max_active_orders_override !== undefined);
-    if (hasStoreCap) {
-      const ordRes = await runner.query(
-        `SELECT merchant_id, COUNT(*)::int AS cnt
-           FROM orders
-          WHERE merchant_id = ANY($1::uuid[])
-            AND status <> 'delivered'
-            AND status <> 'cancelled'
-            AND status <> 'returned'
-            AND status <> 'refunded'
-          GROUP BY merchant_id`,
-        [candidateMerchantIds]
-      );
-      for (const r of ordRes.rows) {
-        activeOrdersByMerchant.set(r.merchant_id, Number(r.cnt || 0));
+    const cappedMerchantIds = Array.from(
+      new Set(
+        storeRes.rows
+          .filter((r: any) => r.max_active_orders_override !== null && r.max_active_orders_override !== undefined)
+          .map((r: any) => String(r.merchant_id))
+      )
+    );
+    if (cappedMerchantIds.length > 0) {
+      if (isPgMemRunner(runner)) {
+        for (const merchantId of cappedMerchantIds) {
+          const ordRes = await runner.query(
+            `SELECT COUNT(*)::int AS cnt
+               FROM orders
+              WHERE merchant_id = $1
+                AND status <> 'delivered'
+                AND status <> 'cancelled'
+                AND status <> 'returned'
+                AND status <> 'refunded'`,
+            [merchantId]
+          );
+          activeOrdersByMerchant.set(merchantId, Number(ordRes.rows[0]?.cnt || 0));
+        }
+      } else {
+        const ordRes = await runner.query(
+          `SELECT merchant_id, COUNT(*)::int AS cnt
+             FROM orders
+            WHERE merchant_id = ANY($1::uuid[])
+              AND status <> 'delivered'
+              AND status <> 'cancelled'
+              AND status <> 'returned'
+              AND status <> 'refunded'
+            GROUP BY merchant_id`,
+          [cappedMerchantIds]
+        );
+        for (const r of ordRes.rows) {
+          activeOrdersByMerchant.set(r.merchant_id, Number(r.cnt || 0));
+        }
       }
     }
 
@@ -500,6 +555,7 @@ export class ServiceabilityService {
         rejectionReason:
           candidateStores[0]?._ineligibleReason ||
           `No eligible store is currently available to fulfil this order in '${areaRow.name}'.`,
+        hasTransientCapacityRejection: candidateStores.some((c) => !c.capacityAvailable),
       };
     }
 
@@ -524,8 +580,9 @@ export class ServiceabilityService {
       !input.storeId &&
       (!input.items || input.items.length === 0);
 
+    const readVersion = canUseCache ? await getGeoCatalogVersion() : undefined;
     if (canUseCache) {
-      const cached = await getCachedServiceability(lat, lng, input.merchantId || null);
+      const cached = await getCachedServiceability(lat, lng, input.merchantId || null, readVersion);
       if (cached) {
         return cached;
       }
@@ -542,7 +599,7 @@ export class ServiceabilityService {
         postgisVerified: hasPostGis,
       });
       if (canUseCache) {
-        await setCachedServiceability(lat, lng, input.merchantId || null, outResult);
+        await setCachedServiceability(lat, lng, input.merchantId || null, outResult, readVersion);
       }
       return outResult;
     }
@@ -558,7 +615,7 @@ export class ServiceabilityService {
         postgisVerified: hasPostGis,
         areaRow: primary,
       });
-      if (canUseCache) await setCachedServiceability(lat, lng, input.merchantId || null, res);
+      if (canUseCache) await setCachedServiceability(lat, lng, input.merchantId || null, res, readVersion);
       return res;
     }
 
@@ -571,7 +628,7 @@ export class ServiceabilityService {
         postgisVerified: hasPostGis,
         areaRow: primary,
       });
-      if (canUseCache) await setCachedServiceability(lat, lng, input.merchantId || null, res);
+      if (canUseCache) await setCachedServiceability(lat, lng, input.merchantId || null, res, readVersion);
       return res;
     }
 
@@ -584,7 +641,7 @@ export class ServiceabilityService {
         postgisVerified: hasPostGis,
         areaRow: primary,
       });
-      if (canUseCache) await setCachedServiceability(lat, lng, input.merchantId || null, res);
+      if (canUseCache) await setCachedServiceability(lat, lng, input.merchantId || null, res, readVersion);
       return res;
     }
 
@@ -638,7 +695,9 @@ export class ServiceabilityService {
         areaRow: primary,
         candidateStores: storeEval.candidateStores,
       });
-      if (canUseCache) await setCachedServiceability(lat, lng, input.merchantId || null, res);
+      if (canUseCache && !storeEval.hasTransientCapacityRejection) {
+        await setCachedServiceability(lat, lng, input.merchantId || null, res, readVersion);
+      }
       return res;
     }
 
@@ -706,7 +765,7 @@ export class ServiceabilityService {
     };
 
     if (canUseCache) {
-      await setCachedServiceability(lat, lng, input.merchantId || null, okResult);
+      await setCachedServiceability(lat, lng, input.merchantId || null, okResult, readVersion);
     }
 
     return okResult;
@@ -748,7 +807,14 @@ export class ServiceabilityService {
       );
     }
 
-    // 2. Single-table row lock on delivery_areas (deterministic lock ordering, safe across PostgreSQL & pg-mem)
+    // 2. Top-down parent-child deterministic lock order:
+    // cities (FOR SHARE) -> operational_zones (FOR SHARE) -> delivery_areas (FOR UPDATE)
+    if (initial.city?.id) {
+      await client.query(`SELECT id FROM cities WHERE id = $1 FOR SHARE`, [initial.city.id]);
+    }
+    if (initial.operationalZone?.id) {
+      await client.query(`SELECT id FROM operational_zones WHERE id = $1 FOR SHARE`, [initial.operationalZone.id]);
+    }
     const lockAreaRes = await client.query(
       `SELECT * FROM delivery_areas WHERE id = $1 FOR UPDATE`,
       [initial.deliveryArea.id]
@@ -824,6 +890,20 @@ export class ServiceabilityService {
       throw new GeoError('DELIVERY_AREA_INACTIVE', 'Delivery area has no active boundary.', 422, 'DELIVERY_AREA_INACTIVE');
     }
 
+    const lockedTz = hier.city_timezone || 'Asia/Kolkata';
+    if (
+      !isWithinOperatingHours(hier.city_operating_hours, lockedTz) ||
+      !isWithinOperatingHours(hier.zone_operating_hours, lockedTz) ||
+      !isWithinOperatingHours(lockedArea.operating_hours, lockedTz)
+    ) {
+      throw new GeoError(
+        'TEMPORARILY_UNAVAILABLE',
+        `Delivery area '${lockedArea.name}' is currently outside operating hours.`,
+        422,
+        'TEMPORARILY_UNAVAILABLE'
+      );
+    }
+
     if (hasPostGis) {
       const covRes = await client.query(
         `SELECT ST_Covers(geom, ST_SetSRID(ST_MakePoint($3, $2), 4326)) AS covered
@@ -873,7 +953,7 @@ export class ServiceabilityService {
       );
     }
 
-    // 6. Re-evaluate candidate stores under lock
+    // 6. Re-evaluate candidate stores under lock (sdaa FOR SHARE -> merchants FOR SHARE / FOR NO KEY UPDATE)
     const mergedAreaRow = {
       ...lockedArea,
       ...hier,
@@ -888,6 +968,7 @@ export class ServiceabilityService {
       requestedMerchantId: params.merchantId || initial.selectedStore.merchantId,
       requestedStoreId: params.storeId,
       items: params.items,
+      lockRows: true,
     });
 
     if (!finalStores.selectedStore) {
@@ -895,6 +976,15 @@ export class ServiceabilityService {
         'STORE_UNAVAILABLE',
         finalStores.rejectionReason || 'Selected store is no longer available.',
         422,
+        'STORE_UNAVAILABLE'
+      );
+    }
+
+    if (params.expectedMerchantId && params.expectedMerchantId !== finalStores.selectedStore.merchantId) {
+      throw new GeoError(
+        'SERVICEABILITY_CHANGED_REQUOTE_REQUIRED',
+        'Selected fulfilling store changed after quote generation. Please recalculate checkout.',
+        409,
         'STORE_UNAVAILABLE'
       );
     }

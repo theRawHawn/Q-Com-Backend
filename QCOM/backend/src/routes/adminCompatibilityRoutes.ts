@@ -13,6 +13,7 @@ import { couponPromotionService, CouponPromotionError } from '../modules/pricing
 import { metricsService } from '../modules/observability/metricsService.js';
 import { alertService, ALERT_ESCALATION_POLICY } from '../modules/observability/alertService.js';
 import { REDIS_FAILURE_MATRIX } from '../database/redis.js';
+import { bumpGeoCatalogVersion } from '../modules/geo/geoCache.js';
 
 export const adminCompatibilityRouter = Router();
 
@@ -23,6 +24,7 @@ const FINANCE_ROLES = ['SUPER_ADMIN', 'FINANCE_ADMIN'];
 const AUDIT_VIEW_ROLES = ['SUPER_ADMIN', 'ADMIN', 'OPERATIONS', 'FINANCE_ADMIN'];
 const PROMO_ROLES = ['SUPER_ADMIN', 'ADMIN', 'OPERATIONS', 'MARKETING_ADMIN'];
 const SUPER_ADMIN_ONLY = ['SUPER_ADMIN'];
+const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 // Indian Operational Cities reference data
 const OPERATIONAL_CITIES = [
@@ -534,15 +536,44 @@ adminCompatibilityRouter.post('/riders/:id/release-payout', authenticate, requir
  */
 adminCompatibilityRouter.post('/sellers/:id/approve', authenticate, requireRole(SELLER_OPS_ROLES), adminSensitiveRateLimiter, async (req: Request, res: Response): Promise<void> => {
   const { id } = req.params;
+  if (!UUID_REGEX.test(id)) {
+    res.status(400).json({ success: false, error: 'INVALID_ID', message: 'Invalid seller ID format.' });
+    return;
+  }
   const pool = getPool();
+  const client = await pool.connect();
   try {
-    await pool.query(`UPDATE merchants SET status = 'ACTIVE', updated_at = NOW() WHERE id = $1`, [id]);
+    await client.query('BEGIN');
+    const existing = await client.query<{ id: string; status: string }>(
+      `SELECT id, status FROM merchants WHERE id = $1 FOR UPDATE`,
+      [id]
+    );
+    if (existing.rows.length === 0) {
+      await client.query('ROLLBACK');
+      res.status(404).json({ success: false, error: 'SELLER_NOT_FOUND', message: 'Seller not found.' });
+      return;
+    }
+    const prevStatus = existing.rows[0].status;
+    await client.query(
+      `UPDATE merchants
+          SET status = 'ACTIVE',
+              is_online = TRUE,
+              is_paused = FALSE,
+              pause_reason = NULL,
+              updated_at = NOW()
+        WHERE id = $1`,
+      [id]
+    );
+    await client.query('COMMIT');
+    await bumpGeoCatalogVersion();
     await recordAuditEvent({
       actorId: req.auth!.userId,
       actorType: 'ADMIN',
       action: 'ADMIN_SELLER_APPROVED',
       entityType: 'MERCHANT',
       entityId: id,
+      oldState: { status: prevStatus },
+      newState: { status: 'ACTIVE', isOnline: true, isPaused: false },
       ipAddress: req.ip,
       userAgent: req.headers['user-agent'] as string | undefined,
     });
@@ -550,13 +581,17 @@ adminCompatibilityRouter.post('/sellers/:id/approve', authenticate, requireRole(
       success: true,
       message: 'Seller approved successfully.',
       sellerId: id,
+      status: 'ACTIVE',
     });
   } catch (err: any) {
+    await client.query('ROLLBACK').catch(() => {});
     res.status(500).json({
       success: false,
       error: 'APPROVAL_FAILED',
       message: safeErrorMessage(err, 'Failed to approve seller.'),
     });
+  } finally {
+    client.release();
   }
 });
 
@@ -936,43 +971,113 @@ adminCompatibilityRouter.post('/employees/:id/assign-roles', authenticate, requi
 
 adminCompatibilityRouter.post('/sellers/:id/suspend', authenticate, requireRole(SELLER_OPS_ROLES), adminSensitiveRateLimiter, async (req: Request, res: Response): Promise<void> => {
   const { id } = req.params;
-  const { reason } = req.body;
+  if (!UUID_REGEX.test(id)) {
+    res.status(400).json({ success: false, error: 'INVALID_ID', message: 'Invalid seller ID format.' });
+    return;
+  }
+  const rawReason = typeof req.body?.reason === 'string' ? req.body.reason.trim() : '';
+  const effectiveReason = rawReason || 'Suspended by administrator';
   const pool = getPool();
+  const client = await pool.connect();
   try {
-    await pool.query(`UPDATE merchants SET status = 'SUSPENDED', updated_at = NOW() WHERE id = $1`, [id]);
+    await client.query('BEGIN');
+    const existing = await client.query<{ id: string; status: string; is_online: boolean; is_paused: boolean }>(
+      `SELECT id, status, is_online, is_paused FROM merchants WHERE id = $1 FOR UPDATE`,
+      [id]
+    );
+    if (existing.rows.length === 0) {
+      await client.query('ROLLBACK');
+      res.status(404).json({ success: false, error: 'SELLER_NOT_FOUND', message: 'Seller not found.' });
+      return;
+    }
+    const prev = existing.rows[0];
+    await client.query(
+      `UPDATE merchants
+          SET status = 'SUSPENDED',
+              is_online = FALSE,
+              is_paused = TRUE,
+              pause_reason = $2,
+              updated_at = NOW()
+        WHERE id = $1`,
+      [id, effectiveReason]
+    );
+    await client.query('COMMIT');
+    await bumpGeoCatalogVersion();
     await recordAuditEvent({
       actorId: req.auth!.userId,
       actorType: 'ADMIN',
       action: 'SELLER_SUSPENDED',
       entityType: 'MERCHANT',
       entityId: id,
-      newState: { reason },
+      oldState: { status: prev.status, isOnline: prev.is_online, isPaused: prev.is_paused },
+      newState: { status: 'SUSPENDED', isOnline: false, isPaused: true, reason: effectiveReason },
       ipAddress: req.ip,
       userAgent: req.headers['user-agent'] as string | undefined,
     });
-    res.status(200).json({ success: true, message: 'Seller suspended successfully', sellerId: id, reason });
+    res.status(200).json({
+      success: true,
+      message: 'Seller suspended successfully',
+      sellerId: id,
+      status: 'SUSPENDED',
+      reason: effectiveReason,
+    });
   } catch (err: any) {
+    await client.query('ROLLBACK').catch(() => {});
     res.status(500).json({ success: false, error: 'SUSPEND_FAILED', message: safeErrorMessage(err, 'Failed to suspend seller.') });
+  } finally {
+    client.release();
   }
 });
 
 adminCompatibilityRouter.post('/sellers/:id/reactivate', authenticate, requireRole(SELLER_OPS_ROLES), adminSensitiveRateLimiter, async (req: Request, res: Response): Promise<void> => {
   const { id } = req.params;
+  if (!UUID_REGEX.test(id)) {
+    res.status(400).json({ success: false, error: 'INVALID_ID', message: 'Invalid seller ID format.' });
+    return;
+  }
   const pool = getPool();
+  const client = await pool.connect();
   try {
-    await pool.query(`UPDATE merchants SET status = 'ACTIVE', updated_at = NOW() WHERE id = $1`, [id]);
+    await client.query('BEGIN');
+    const existing = await client.query<{ id: string; status: string; is_online: boolean; is_paused: boolean }>(
+      `SELECT id, status, is_online, is_paused FROM merchants WHERE id = $1 FOR UPDATE`,
+      [id]
+    );
+    if (existing.rows.length === 0) {
+      await client.query('ROLLBACK');
+      res.status(404).json({ success: false, error: 'SELLER_NOT_FOUND', message: 'Seller not found.' });
+      return;
+    }
+    const prev = existing.rows[0];
+    await client.query(
+      `UPDATE merchants
+          SET status = 'ACTIVE',
+              is_online = TRUE,
+              is_paused = FALSE,
+              pause_reason = NULL,
+              updated_at = NOW()
+        WHERE id = $1`,
+      [id]
+    );
+    await client.query('COMMIT');
+    await bumpGeoCatalogVersion();
     await recordAuditEvent({
       actorId: req.auth!.userId,
       actorType: 'ADMIN',
       action: 'SELLER_REACTIVATED',
       entityType: 'MERCHANT',
       entityId: id,
+      oldState: { status: prev.status, isOnline: prev.is_online, isPaused: prev.is_paused },
+      newState: { status: 'ACTIVE', isOnline: true, isPaused: false },
       ipAddress: req.ip,
       userAgent: req.headers['user-agent'] as string | undefined,
     });
-    res.status(200).json({ success: true, message: 'Seller reactivated successfully', sellerId: id });
+    res.status(200).json({ success: true, message: 'Seller reactivated successfully', sellerId: id, status: 'ACTIVE' });
   } catch (err: any) {
+    await client.query('ROLLBACK').catch(() => {});
     res.status(500).json({ success: false, error: 'REACTIVATE_FAILED', message: safeErrorMessage(err, 'Failed to reactivate seller.') });
+  } finally {
+    client.release();
   }
 });
 
@@ -982,21 +1087,65 @@ adminCompatibilityRouter.put('/sellers/:id', authenticate, requireRole(SELLER_OP
 
 adminCompatibilityRouter.delete('/sellers/:id', authenticate, requireRole(SELLER_OPS_ROLES), adminSensitiveRateLimiter, async (req: Request, res: Response): Promise<void> => {
   const { id } = req.params;
+  if (!UUID_REGEX.test(id)) {
+    res.status(400).json({ success: false, error: 'INVALID_ID', message: 'Invalid seller ID format.' });
+    return;
+  }
+  const rawReason = typeof req.body?.reason === 'string' ? req.body.reason.trim() : '';
+  const effectiveReason = rawReason || 'Deactivated by administrator';
   const pool = getPool();
+  const client = await pool.connect();
   try {
-    await pool.query(`UPDATE merchants SET status = 'INACTIVE', updated_at = NOW() WHERE id = $1`, [id]);
+    await client.query('BEGIN');
+    const existing = await client.query<{ id: string; status: string; is_online: boolean; is_paused: boolean }>(
+      `SELECT id, status, is_online, is_paused FROM merchants WHERE id = $1 FOR UPDATE`,
+      [id]
+    );
+    if (existing.rows.length === 0) {
+      await client.query('ROLLBACK');
+      res.status(404).json({ success: false, error: 'SELLER_NOT_FOUND', message: 'Seller not found.' });
+      return;
+    }
+    const prev = existing.rows[0];
+    // Preserve historical orders, invoices, ledgers, and store_delivery_area_assignments by
+    // soft-deactivating within the schema-enforced merchant status lifecycle (SUSPENDED + offline + paused).
+    await client.query(
+      `UPDATE merchants
+          SET status = 'SUSPENDED',
+              is_online = FALSE,
+              is_paused = TRUE,
+              pause_reason = $2,
+              updated_at = NOW()
+        WHERE id = $1`,
+      [id, effectiveReason]
+    );
+    await client.query('COMMIT');
+    await bumpGeoCatalogVersion();
     await recordAuditEvent({
       actorId: req.auth!.userId,
       actorType: 'ADMIN',
       action: 'SELLER_DEACTIVATED',
       entityType: 'MERCHANT',
       entityId: id,
+      oldState: { status: prev.status, isOnline: prev.is_online, isPaused: prev.is_paused },
+      newState: { status: 'SUSPENDED', isOnline: false, isPaused: true, reason: effectiveReason },
       ipAddress: req.ip,
       userAgent: req.headers['user-agent'] as string | undefined,
     });
-    res.status(200).json({ success: true, message: 'Seller deactivated', sellerId: id });
+    res.status(200).json({
+      success: true,
+      message: 'Seller deactivated',
+      sellerId: id,
+      status: 'SUSPENDED',
+      isOnline: false,
+      isPaused: true,
+      reason: effectiveReason,
+    });
   } catch (err: any) {
+    await client.query('ROLLBACK').catch(() => {});
     res.status(500).json({ success: false, error: 'DELETE_SELLER_FAILED', message: safeErrorMessage(err, 'Failed to deactivate seller.') });
+  } finally {
+    client.release();
   }
 });
 

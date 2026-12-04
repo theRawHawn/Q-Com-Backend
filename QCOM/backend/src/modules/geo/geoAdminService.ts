@@ -174,6 +174,28 @@ export class GeoAdminService {
     return clean;
   }
 
+  private async acquireCityOverlapLock(client: pg.PoolClient, cityId: string): Promise<void> {
+    if (isPgMemRunner(client)) {
+      return;
+    }
+    await client.query(
+      `SELECT pg_advisory_xact_lock(hashtext('geo_city_overlap'), hashtext($1::text))`,
+      [cityId]
+    );
+  }
+
+  public async getZoneCityId(zoneId: string): Promise<string | null> {
+    const pool = getPool();
+    const res = await pool.query(`SELECT city_id FROM operational_zones WHERE id = $1`, [zoneId]);
+    return res.rows[0]?.city_id || null;
+  }
+
+  public async getDeliveryAreaCityId(areaId: string): Promise<string | null> {
+    const pool = getPool();
+    const res = await pool.query(`SELECT city_id FROM delivery_areas WHERE id = $1`, [areaId]);
+    return res.rows[0]?.city_id || null;
+  }
+
   private async checkBoundaryInteriorOverlap(params: {
     client: pg.PoolClient;
     cityId: string;
@@ -675,7 +697,7 @@ export class GeoAdminService {
     const status = input.status ? this.assertValidLifecycleStatus(input.status) : 'DRAFT';
 
     const created = await transaction(async (client) => {
-      const cityCheck = await client.query(`SELECT id FROM cities WHERE id = $1`, [input.cityId]);
+      const cityCheck = await client.query(`SELECT id FROM cities WHERE id = $1 FOR SHARE`, [input.cityId]);
       if (cityCheck.rows.length === 0) {
         throw new GeoError('CITY_NOT_FOUND', `Parent city '${input.cityId}' not found.`, 404);
       }
@@ -761,6 +783,12 @@ export class GeoAdminService {
     actor: GeoActorContext
   ) {
     const updated = await transaction(async (client) => {
+      const zoneMetaRes = await client.query(`SELECT city_id FROM operational_zones WHERE id = $1`, [zoneId]);
+      if (zoneMetaRes.rows.length === 0) {
+        throw new GeoError('ZONE_NOT_FOUND', `Operational zone '${zoneId}' not found.`, 404);
+      }
+      // Top-down lock order: cities (FOR SHARE) -> operational_zones (FOR UPDATE)
+      await client.query(`SELECT id FROM cities WHERE id = $1 FOR SHARE`, [zoneMetaRes.rows[0].city_id]);
       const existingRes = await client.query(`SELECT * FROM operational_zones WHERE id = $1 FOR UPDATE`, [zoneId]);
       if (existingRes.rows.length === 0) {
         throw new GeoError('ZONE_NOT_FOUND', `Operational zone '${zoneId}' not found.`, 404);
@@ -814,6 +842,11 @@ export class GeoAdminService {
   ) {
     const status = this.assertValidLifecycleStatus(params.status);
     const updated = await transaction(async (client) => {
+      const zoneMetaRes = await client.query(`SELECT city_id FROM operational_zones WHERE id = $1`, [zoneId]);
+      if (zoneMetaRes.rows.length === 0) {
+        throw new GeoError('ZONE_NOT_FOUND', `Operational zone '${zoneId}' not found.`, 404);
+      }
+      await client.query(`SELECT id FROM cities WHERE id = $1 FOR SHARE`, [zoneMetaRes.rows[0].city_id]);
       const existingRes = await client.query(`SELECT * FROM operational_zones WHERE id = $1 FOR UPDATE`, [zoneId]);
       if (existingRes.rows.length === 0) {
         throw new GeoError('ZONE_NOT_FOUND', `Operational zone '${zoneId}' not found.`, 404);
@@ -903,8 +936,12 @@ export class GeoAdminService {
 
     const created = await transaction(async (client) => {
       const hasPostGis = await this.checkPostGisAvailable(client);
+      const cityCheck = await client.query(`SELECT id FROM cities WHERE id = $1 FOR SHARE`, [input.cityId]);
+      if (cityCheck.rows.length === 0) {
+        throw new GeoError('CITY_NOT_FOUND', `Parent city '${input.cityId}' not found.`, 404);
+      }
       const zoneRes = await client.query(
-        `SELECT id, city_id FROM operational_zones WHERE id = $1`,
+        `SELECT id, city_id FROM operational_zones WHERE id = $1 FOR SHARE`,
         [input.zoneId]
       );
       if (zoneRes.rows.length === 0) {
@@ -916,6 +953,9 @@ export class GeoAdminService {
           'Operational zone does not belong to the specified cityId.',
           400
         );
+      }
+      if (status === 'ACTIVE' && !input.allowOverlap && input.boundary) {
+        await this.acquireCityOverlapLock(client, input.cityId);
       }
 
       let insertedArea: any;
@@ -996,6 +1036,15 @@ export class GeoAdminService {
   ) {
     const result = await transaction(async (client) => {
       const hasPostGis = await this.checkPostGisAvailable(client);
+      const areaMetaRes = await client.query(`SELECT city_id, zone_id FROM delivery_areas WHERE id = $1`, [areaId]);
+      if (areaMetaRes.rows.length === 0) {
+        throw new GeoError('DELIVERY_AREA_NOT_FOUND', `Delivery area '${areaId}' not found.`, 404);
+      }
+      const meta = areaMetaRes.rows[0];
+      await client.query(`SELECT id FROM cities WHERE id = $1 FOR SHARE`, [meta.city_id]);
+      await client.query(`SELECT id FROM operational_zones WHERE id = $1 FOR SHARE`, [meta.zone_id]);
+      await this.acquireCityOverlapLock(client, meta.city_id);
+
       const areaRes = await client.query(`SELECT * FROM delivery_areas WHERE id = $1 FOR UPDATE`, [areaId]);
       if (areaRes.rows.length === 0) {
         throw new GeoError('DELIVERY_AREA_NOT_FOUND', `Delivery area '${areaId}' not found.`, 404);
@@ -1047,6 +1096,15 @@ export class GeoAdminService {
   ) {
     const updated = await transaction(async (client) => {
       const hasPostGis = await this.checkPostGisAvailable(client);
+      const areaMetaRes = await client.query(`SELECT city_id, zone_id FROM delivery_areas WHERE id = $1`, [areaId]);
+      if (areaMetaRes.rows.length === 0) {
+        throw new GeoError('DELIVERY_AREA_NOT_FOUND', `Delivery area '${areaId}' not found.`, 404);
+      }
+      const meta = areaMetaRes.rows[0];
+      await client.query(`SELECT id FROM cities WHERE id = $1 FOR SHARE`, [meta.city_id]);
+      await client.query(`SELECT id FROM operational_zones WHERE id = $1 FOR SHARE`, [meta.zone_id]);
+      await this.acquireCityOverlapLock(client, meta.city_id);
+
       const existingRes = await client.query(`SELECT * FROM delivery_areas WHERE id = $1 FOR UPDATE`, [areaId]);
       if (existingRes.rows.length === 0) {
         throw new GeoError('DELIVERY_AREA_NOT_FOUND', `Delivery area '${areaId}' not found.`, 404);
@@ -1132,6 +1190,17 @@ export class GeoAdminService {
     const status = this.assertValidLifecycleStatus(params.status);
     const updated = await transaction(async (client) => {
       const hasPostGis = await this.checkPostGisAvailable(client);
+      const areaMetaRes = await client.query(`SELECT city_id, zone_id FROM delivery_areas WHERE id = $1`, [areaId]);
+      if (areaMetaRes.rows.length === 0) {
+        throw new GeoError('DELIVERY_AREA_NOT_FOUND', `Delivery area '${areaId}' not found.`, 404);
+      }
+      const meta = areaMetaRes.rows[0];
+      await client.query(`SELECT id FROM cities WHERE id = $1 FOR SHARE`, [meta.city_id]);
+      await client.query(`SELECT id FROM operational_zones WHERE id = $1 FOR SHARE`, [meta.zone_id]);
+      if (status === 'ACTIVE') {
+        await this.acquireCityOverlapLock(client, meta.city_id);
+      }
+
       const existingRes = await client.query(`SELECT * FROM delivery_areas WHERE id = $1 FOR UPDATE`, [areaId]);
       if (existingRes.rows.length === 0) {
         throw new GeoError('DELIVERY_AREA_NOT_FOUND', `Delivery area '${areaId}' not found.`, 404);
@@ -1361,12 +1430,12 @@ export class GeoAdminService {
     }
 
     const assignment = await transaction(async (client) => {
-      const areaRes = await client.query(`SELECT id, city_id FROM delivery_areas WHERE id = $1`, [input.deliveryAreaId]);
+      const areaRes = await client.query(`SELECT id, city_id FROM delivery_areas WHERE id = $1 FOR SHARE`, [input.deliveryAreaId]);
       if (areaRes.rows.length === 0) {
         throw new GeoError('DELIVERY_AREA_NOT_FOUND', `Delivery area '${input.deliveryAreaId}' not found.`, 404);
       }
 
-      const merchRes = await client.query(`SELECT id, status FROM merchants WHERE id = $1`, [input.merchantId]);
+      const merchRes = await client.query(`SELECT id, status FROM merchants WHERE id = $1 FOR SHARE`, [input.merchantId]);
       if (merchRes.rows.length === 0) {
         throw new GeoError('MERCHANT_NOT_FOUND', `Merchant '${input.merchantId}' not found.`, 404);
       }
@@ -1454,6 +1523,7 @@ export class GeoAdminService {
     }
 
     const updated = await transaction(async (client) => {
+      await client.query(`SELECT id FROM delivery_areas WHERE id = $1 FOR SHARE`, [deliveryAreaId]);
       const prevRes = await client.query(
         `SELECT * FROM store_delivery_area_assignments
           WHERE delivery_area_id = $1 AND merchant_id = $2
@@ -1467,6 +1537,7 @@ export class GeoAdminService {
           404
         );
       }
+      await client.query(`SELECT id FROM merchants WHERE id = $1 FOR SHARE`, [merchantId]);
       const prev = prevRes.rows[0];
       const res = await client.query(
         `UPDATE store_delivery_area_assignments

@@ -418,6 +418,7 @@ async function runPostgresChecks(
       assert.ok(applied.some((name) => name.startsWith('033_')), 'Fresh database must apply migration 033.');
       assert.ok(applied.some((name) => name.startsWith('034_')), 'Fresh database must apply migration 034.');
       assert.ok(applied.some((name) => name.startsWith('035_')), 'Fresh database must apply migration 035.');
+      assert.ok(applied.some((name) => name.startsWith('036_')), 'Fresh database must apply migration 036.');
       assert.deepEqual(await runMigrations({ poolOverride: freshPool }), [], 'A migration rerun must apply no changes.');
 
       const previousFiles = migrationFiles.filter((migration) => Number(migration.version) < 25);
@@ -449,6 +450,7 @@ async function runPostgresChecks(
       assert.ok(upgradeApplied.some((name) => name.startsWith('033_')), 'Upgrade must apply migration 033.');
       assert.ok(upgradeApplied.some((name) => name.startsWith('034_')), 'Upgrade must apply migration 034.');
       assert.ok(upgradeApplied.some((name) => name.startsWith('035_')), 'Upgrade must apply migration 035.');
+      assert.ok(upgradeApplied.some((name) => name.startsWith('036_')), 'Upgrade must apply migration 036.');
       const upgradedAlertTable = await upgradePool.query<{ table_name: string }>(
         `SELECT table_name FROM information_schema.tables
          WHERE table_schema = current_schema() AND table_name = 'operational_alert_events'`
@@ -468,6 +470,12 @@ async function runPostgresChecks(
             AND indexname IN ('idx_geo_boundary_versions_geom_gist', 'idx_geo_boundary_versions_geog_gist', 'idx_merchants_geog_gist')`
       );
       assert.equal(upgradedGistIdx.rowCount, 3, 'Migration 035 GiST spatial indexes must exist on upgraded DB.');
+      const upgradedMig036Idx = await upgradePool.query(
+        `SELECT indexname FROM pg_indexes
+          WHERE schemaname = current_schema()
+            AND indexname IN ('idx_delivery_areas_active_boundary', 'idx_sdaa_delivery_area_active')`
+      );
+      assert.equal(upgradedMig036Idx.rowCount, 2, 'Migration 036 planner & store-assignment indexes must exist on upgraded DB.');
       const upgradedTripIndexes = await upgradePool.query<{ indexname: string }>(
         `SELECT indexname FROM pg_indexes
          WHERE schemaname = current_schema()
@@ -654,8 +662,17 @@ async function runPostgresChecks(
         redisModule,
         redisUrl,
       });
+      await runSprint16_6RealPostgresPostgisMultiInstanceChecks({
+        adminUrl,
+        adminPool,
+        freshName,
+        freshPool,
+        createdDatabases,
+        redisModule,
+        redisUrl,
+      });
 
-      console.log('PostgreSQL 16 + PostGIS fresh/upgrade migrations (001-035), Sprint 15.7-16.5 privilege isolation, spatial indexes, backup/restore, WAL/PITR, alerting, concurrency & load/soak checks passed.');
+      console.log('PostgreSQL 16 + PostGIS fresh/upgrade migrations (001-036), Sprint 15.7-16.6 privilege isolation, spatial indexes, multi-instance, unforced planner, backup/restore, WAL/PITR, alerting, concurrency & load/soak checks passed.');
     } finally {
       setPool(null);
       await Promise.all([freshPool.end(), upgradePool.end()]);
@@ -3554,6 +3571,1150 @@ async function runSprint16_5PostgisChecks(ctx: {
   console.log('✓ [PG16-16.5] Real PostGIS, GiST index, concurrency races, historical immutability & Redis cache checks passed.');
 }
 
+async function runHttpServerWorker(): Promise<void> {
+  process.env.NODE_ENV = 'test';
+  process.env.FORCE_REDIS = '1';
+  process.env.PAYMENT_MODE = 'mock';
+  process.env.DATABASE_SSL_MODE = 'disable';
+  const http = await import('node:http');
+  const pgMod = await import('pg');
+  const { setPool } = await import('../../src/database/connection.js');
+  const workerPool = new pgMod.default.Pool({
+    connectionString: process.env.DATABASE_URL!,
+    max: 12,
+  });
+  setPool(workerPool);
+  const redisMod = await import('../../src/database/redis.js');
+  await waitForRealRedis(redisMod);
+  const { createApp } = await import('../../src/app.js');
+  const app = createApp();
+  const server = http.createServer(app);
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const addr = server.address() as { port: number };
+
+  const shutdown = async () => {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    await redisMod.closeRedis().catch(() => {});
+    await workerPool.end().catch(() => {});
+    process.exit(0);
+  };
+  process.on('message', (msg: any) => {
+    if (msg?.stop) void shutdown();
+  });
+  process.on('SIGTERM', () => void shutdown());
+  process.send?.({ ready: true, port: addr.port });
+}
+
+async function runSprint16_6RealPostgresPostgisMultiInstanceChecks(ctx: {
+  adminUrl: URL;
+  adminPool: import('pg').Pool;
+  freshName: string;
+  freshPool: import('pg').Pool;
+  createdDatabases: string[];
+  redisModule: typeof import('../../src/database/redis.js');
+  redisUrl: URL;
+}): Promise<void> {
+  const { adminUrl, adminPool, freshName, freshPool, createdDatabases, redisModule, redisUrl } = ctx;
+  const pgMod = await import('pg');
+  const crypto = await import('node:crypto');
+  const { setPool } = await import('../../src/database/connection.js');
+  const { runMigrations } = await import('../../src/database/migrator.js');
+  const {
+    provisionLeastPrivilegeRoles,
+    prepareMigratorSchemaAndExtensions,
+    applyPostMigrationRoleGrants,
+    buildRoleConnectionUrl,
+  } = await import('../../scripts/provision-db-roles.js');
+  const { executeBackupAndRestoreVerification } = await import('../../scripts/backup-restore-verify.js');
+  const { geoAdminService } = await import('../../src/modules/geo/geoAdminService.js');
+  const { serviceabilityService } = await import('../../src/modules/geo/serviceabilityService.js');
+  const { orderService } = await import('../../src/modules/orders/orderService.js');
+  const { cancellationService } = await import('../../src/modules/orders/cancellationService.js');
+  const { signAccessToken } = await import('../../src/modules/auth/jwt.js');
+
+  console.log('\n[PG16-16.6] Running Sprint 16.6 Independent Geographic Integrity, Multi-Instance & Unforced Planner Suite...');
+
+  // ---------------------------------------------------------------------------
+  // 1. Fresh DB role-segregated bootstrap as NOSUPERUSER qcom_migrator + PostGIS pre-provision
+  // ---------------------------------------------------------------------------
+  const migDbName = `qcom_s166_mig_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`;
+  await adminPool.query(`CREATE DATABASE "${migDbName}"`);
+  createdDatabases.push(migDbName);
+  const segPw = {
+    migratorPassword: `S166Mig_${crypto.randomBytes(8).toString('hex')}`,
+    appRuntimePassword: `S166Rt_${crypto.randomBytes(8).toString('hex')}`,
+    readOnlyPassword: `S166Ro_${crypto.randomBytes(8).toString('hex')}`,
+  };
+  await provisionLeastPrivilegeRoles(adminPool, migDbName, segPw);
+
+  const migDbAdminPool = new pgMod.default.Pool({ connectionString: withDatabase(adminUrl, migDbName), max: 2 });
+  const migratorPool = new pgMod.default.Pool({
+    connectionString: buildRoleConnectionUrl(adminUrl.toString(), 'qcom_migrator', segPw.migratorPassword, migDbName),
+    max: 4,
+  });
+  const rtVerifyPool = new pgMod.default.Pool({
+    connectionString: buildRoleConnectionUrl(adminUrl.toString(), 'qcom_app_runtime', segPw.appRuntimePassword, migDbName),
+    max: 2,
+  });
+  try {
+    const rolRes = await migDbAdminPool.query<{ rolname: string; rolsuper: boolean }>(
+      `SELECT rolname, rolsuper FROM pg_roles WHERE rolname IN ('qcom_migrator', 'qcom_app_runtime', 'qcom_readonly') ORDER BY rolname`
+    );
+    assert.equal(rolRes.rows.length, 3, 'All 3 least-privilege DB roles must exist');
+    for (const r of rolRes.rows) {
+      assert.equal(r.rolsuper, false, `Role ${r.rolname} must NOT be superuser`);
+    }
+
+    const pgisOk = await prepareMigratorSchemaAndExtensions(migDbAdminPool);
+    assert.equal(pgisOk, true, 'Admin pool must install PostGIS prior to NOSUPERUSER qcom_migrator execution');
+    setPool(migratorPool);
+    const migFilesApplied = await runMigrations({ poolOverride: migratorPool });
+    assert.ok(migFilesApplied.some((f) => f.startsWith('036_')), 'NOSUPERUSER qcom_migrator must apply 001-036 cleanly');
+    assert.deepEqual(await runMigrations({ poolOverride: migratorPool }), [], 'Repeated migration runner execution must apply 0 files');
+    await applyPostMigrationRoleGrants(migDbAdminPool);
+
+    for (const deniedSql of [
+      `UPDATE geographic_boundary_versions SET geojson_sha256 = 'tamper'`,
+      `DELETE FROM geographic_boundary_versions WHERE id = '${crypto.randomUUID()}'`,
+      `DELETE FROM geographic_audit_events WHERE id = '${crypto.randomUUID()}'`,
+      `DELETE FROM cities WHERE id = '${crypto.randomUUID()}'`,
+      `DELETE FROM operational_zones WHERE id = '${crypto.randomUUID()}'`,
+      `DELETE FROM delivery_areas WHERE id = '${crypto.randomUUID()}'`,
+      `DELETE FROM store_delivery_area_assignments WHERE id = '${crypto.randomUUID()}'`,
+      `SELECT version FROM schema_migrations LIMIT 1`,
+    ]) {
+      await assert.rejects(
+        () => rtVerifyPool.query(deniedSql),
+        (err: any) => err?.code === '42501',
+        `qcom_app_runtime must be denied: ${deniedSql}`
+      );
+    }
+    console.log('✓ [PG16-16.6] Fresh NOSUPERUSER qcom_migrator 001-036 bootstrap & runtime role denial verified.');
+  } finally {
+    setPool(freshPool);
+    await Promise.all([migDbAdminPool.end(), migratorPool.end(), rtVerifyPool.end()]);
+  }
+
+  // Explicit 035 -> 036 upgrade test under NOSUPERUSER qcom_migrator with existing geo rows preserved
+  const upg035DbName = `qcom_s166_u35_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`;
+  await adminPool.query(`CREATE DATABASE "${upg035DbName}"`);
+  createdDatabases.push(upg035DbName);
+  const upgPw = {
+    migratorPassword: `S166U35Mig_${crypto.randomBytes(8).toString('hex')}`,
+    appRuntimePassword: `S166U35Rt_${crypto.randomBytes(8).toString('hex')}`,
+    readOnlyPassword: `S166U35Ro_${crypto.randomBytes(8).toString('hex')}`,
+  };
+  await provisionLeastPrivilegeRoles(adminPool, upg035DbName, upgPw);
+  const upg035AdminPool = new pgMod.default.Pool({ connectionString: withDatabase(adminUrl, upg035DbName), max: 2 });
+  const upg035MigratorPool = new pgMod.default.Pool({
+    connectionString: buildRoleConnectionUrl(adminUrl.toString(), 'qcom_migrator', upgPw.migratorPassword, upg035DbName),
+    max: 4,
+  });
+  let upgTempDir: string | undefined;
+  try {
+    const { getMigrationFiles } = await import('../../src/database/migrator.js');
+    await prepareMigratorSchemaAndExtensions(upg035AdminPool);
+    upgTempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'qcom-it-upg035-'));
+    const allMigs = getMigrationFiles(migrationRoot);
+    for (const m of allMigs.filter((x) => Number(x.version) <= 35)) {
+      await fs.copyFile(m.fullPath, path.join(upgTempDir, m.name));
+    }
+    setPool(upg035MigratorPool);
+    const appliedTo35 = await runMigrations({ poolOverride: upg035MigratorPool, migrationsDir: upgTempDir });
+    assert.equal(appliedTo35.length, 35, 'Upgrade baseline must apply strictly 001-035');
+    await upg035MigratorPool.query(
+      `INSERT INTO cities (code, name, state, state_code, status) VALUES ('UPG35-CITY', 'Upgrade 35 City', 'Karnataka', '29', 'ACTIVE')`
+    );
+    const applied036Only = await runMigrations({ poolOverride: upg035MigratorPool });
+    assert.deepEqual(
+      applied036Only,
+      ['036_sprint16_6_geo_integrity_and_indexes.sql'],
+      '035 -> 036 upgrade as NOSUPERUSER qcom_migrator must apply strictly 036'
+    );
+    assert.deepEqual(await runMigrations({ poolOverride: upg035MigratorPool }), [], 'Repeated runner after 036 must return []');
+    const upgCityCheck = await upg035MigratorPool.query(`SELECT code FROM cities WHERE code = 'UPG35-CITY'`);
+    assert.equal(upgCityCheck.rowCount, 1, 'Existing 035 geo data must be preserved after 036 upgrade');
+    const upgIdxCheck = await upg035MigratorPool.query(
+      `SELECT indexname FROM pg_indexes WHERE schemaname = 'public' AND indexname IN ('idx_delivery_areas_active_boundary', 'idx_sdaa_delivery_area_active')`
+    );
+    assert.equal(upgIdxCheck.rowCount, 2, '036 indexes must be present after 035 -> 036 upgrade');
+    console.log('✓ [PG16-16.6] Explicit 035 -> 036 upgrade as NOSUPERUSER qcom_migrator verified.');
+  } finally {
+    if (upgTempDir) await fs.rm(upgTempDir, { recursive: true, force: true }).catch(() => {});
+    setPool(freshPool);
+    await Promise.all([upg035AdminPool.end(), upg035MigratorPool.end()]);
+  }
+
+  // ---------------------------------------------------------------------------
+  // 2. PostGIS Backup & Restore Parity (PostGIS extension, GiST + 036 indexes, polygon parity)
+  // ---------------------------------------------------------------------------
+  const geoRestoreName = `qcom_s166_rst_${crypto.randomBytes(6).toString('hex')}`;
+  await adminPool.query(`CREATE DATABASE "${geoRestoreName}"`);
+  createdDatabases.push(geoRestoreName);
+  const geoRestorePool = new pgMod.default.Pool({ connectionString: withDatabase(adminUrl, geoRestoreName), max: 4 });
+  try {
+    const rstReport = await executeBackupAndRestoreVerification({
+      sourceAdminUrl: withDatabase(adminUrl, freshName),
+      restoreAdminUrl: withDatabase(adminUrl, geoRestoreName),
+      sourcePool: freshPool,
+      restorePool: geoRestorePool,
+    });
+    assert.ok(rstReport.extensionsVerified.includes('postgis'), 'Restored DB must retain PostGIS extension');
+    const rstIdx = await geoRestorePool.query(
+      `SELECT indexname FROM pg_indexes
+        WHERE schemaname = 'public'
+          AND indexname IN (
+            'idx_geo_boundary_versions_geom_gist',
+            'idx_geo_boundary_versions_geog_gist',
+            'idx_delivery_areas_active_boundary',
+            'idx_sdaa_delivery_area_active'
+          )`
+    );
+    assert.equal(rstIdx.rowCount, 4, 'All spatial GiST and Migration 036 indexes must survive pg_dump/pg_restore');
+    const srcBvCnt = Number((await freshPool.query(`SELECT COUNT(*)::int AS cnt FROM geographic_boundary_versions`)).rows[0].cnt);
+    const rstBvCnt = Number((await geoRestorePool.query(`SELECT COUNT(*)::int AS cnt FROM geographic_boundary_versions`)).rows[0].cnt);
+    assert.equal(rstBvCnt, srcBvCnt, 'Restored boundary version count must match source');
+    console.log(
+      `✓ [PG16-16.6] PostGIS backup & pg_restore verified (mode=${rstReport.mode}, bytes=${rstReport.backupBytes}, bvCount=${rstBvCnt}, constraints=${rstReport.constraintsParity.restoredCount}, indexes=${rstReport.indexesParity.restoredCount}, triggers=${rstReport.triggersParity.restoredCount}, functions=${rstReport.functionsParity.restoredCount}).`
+    );
+  } finally {
+    await geoRestorePool.end();
+  }
+
+  // ---------------------------------------------------------------------------
+  // 3. Setup Isolated Sprint 16.6 City/Zone/Area & Concurrency Scale Races (50/10 & 100/20)
+  // ---------------------------------------------------------------------------
+  setPool(freshPool);
+  const custRow = (await freshPool.query(`SELECT id FROM users ORDER BY created_at ASC LIMIT 1`)).rows[0];
+  const custId = custRow.id as string;
+  const merchRow = (
+    await freshPool.query(`SELECT id FROM merchants WHERE merchant_code = 'MERCH-BLR-01' LIMIT 1`)
+  ).rows[0];
+  const merchantId = merchRow.id as string;
+  const prodRow = (
+    await freshPool.query(
+      `SELECT p.id FROM products p JOIN store_inventory si ON si.product_id = p.id
+       WHERE si.merchant_id = $1 AND si.is_available = TRUE LIMIT 1`,
+      [merchantId]
+    )
+  ).rows[0];
+  const prodId = prodRow.id as string;
+  await freshPool.query(
+    `UPDATE merchants SET latitude = 14.000, longitude = 79.000, status = 'ACTIVE', is_online = TRUE, is_paused = FALSE, service_radius_meters = 25000 WHERE id = $1`,
+    [merchantId]
+  );
+  await freshPool.query(
+    `UPDATE store_inventory SET stock_count = 5000, reserved_count = 0, is_available = TRUE WHERE merchant_id = $1 AND product_id = $2`,
+    [merchantId, prodId]
+  );
+
+  const actor = { actorId: custId, actorRole: 'SUPER_ADMIN', ipAddress: '127.0.0.1' };
+  const s166City = await geoAdminService.createCity(
+    { code: 'PG16-S166-CITY', name: 'PG16 S166 Audit City', state: 'Karnataka', stateCode: '29', status: 'ACTIVE', maxDeliveryDistanceMeters: 50000 },
+    actor
+  );
+  const s166Zone = await geoAdminService.createZone(
+    { cityId: s166City.id, code: 'PG16-S166-ZONE', name: 'PG16 S166 Zone', status: 'ACTIVE' },
+    actor
+  );
+  const s166OtherCity = await geoAdminService.createCity(
+    { code: 'PG16-S166-CITY2', name: 'PG16 S166 Independent City', state: 'Maharashtra', stateCode: '27', status: 'ACTIVE', maxDeliveryDistanceMeters: 50000 },
+    actor
+  );
+  const s166OtherZone = await geoAdminService.createZone(
+    { cityId: s166OtherCity.id, code: 'PG16-S166-ZONE2', name: 'PG16 S166 Independent Zone', status: 'ACTIVE' },
+    actor
+  );
+
+  // Race 1: Simultaneous overlapping polygon creation with allowOverlap=false under READ COMMITTED
+  const overlapRace = await Promise.allSettled([
+    geoAdminService.createDeliveryArea(
+      {
+        cityId: s166City.id,
+        zoneId: s166Zone.id,
+        code: 'S166-OVL-A',
+        name: 'Overlap Race A',
+        status: 'ACTIVE',
+        allowOverlap: false,
+        boundary: { type: 'Polygon', coordinates: [[[78.995, 13.995], [79.005, 13.995], [79.005, 14.005], [78.995, 14.005], [78.995, 13.995]]] },
+      },
+      actor
+    ),
+    geoAdminService.createDeliveryArea(
+      {
+        cityId: s166City.id,
+        zoneId: s166Zone.id,
+        code: 'S166-OVL-B',
+        name: 'Overlap Race B',
+        status: 'ACTIVE',
+        allowOverlap: false,
+        boundary: { type: 'Polygon', coordinates: [[[78.997, 13.997], [79.007, 13.997], [79.007, 14.007], [78.997, 14.007], [78.997, 13.997]]] },
+      },
+      actor
+    ),
+  ]);
+  const ovlWins = overlapRace.filter((r) => r.status === 'fulfilled');
+  const ovlFails = overlapRace.filter((r) => r.status === 'rejected');
+  assert.equal(ovlWins.length, 1, 'Concurrent overlapping polygon creation must admit strictly 1 area');
+  assert.equal(ovlFails.length, 1, 'Second concurrent overlapping polygon must fail closed with 409');
+  assert.equal((ovlFails[0] as PromiseRejectedResult).reason?.code, 'OVERLAPPING_DELIVERY_AREA');
+
+  // Race 2: 50 concurrent checkouts for capacity 10 -> strictly 10 succeed
+  const { deliveryArea: capArea } = await geoAdminService.createDeliveryArea(
+    {
+      cityId: s166City.id,
+      zoneId: s166Zone.id,
+      code: 'S166-CAP-SCALE',
+      name: 'S166 Scale Cap Area',
+      status: 'ACTIVE',
+      maxConcurrentOrders: 10,
+      boundary: { type: 'Polygon', coordinates: [[[79.100, 14.100], [79.120, 14.100], [79.120, 14.120], [79.100, 14.120], [79.100, 14.100]]] },
+    },
+    actor
+  );
+  await geoAdminService.assignStoreToDeliveryArea(
+    { deliveryAreaId: capArea.id, merchantId, priorityRank: 1, maxDeliveryDistanceMeters: 50000 },
+    actor
+  );
+
+  const race50 = await Promise.allSettled(
+    Array.from({ length: 50 }, (_, idx) =>
+      orderService.createOrder({
+        userId: custId,
+        merchantId,
+        items: [{ productId: prodId, quantity: 1 }],
+        paymentMethod: 'Pay on Delivery',
+        placeOfSupplyStateCode: '29',
+        jobSite: { address: `S166 Cap50 ${idx}`, latitude: 14.110, longitude: 79.110 },
+        idempotencyKey: `s166_cap50_${idx}_${Date.now()}`,
+      })
+    )
+  );
+  assert.equal(race50.filter((r) => r.status === 'fulfilled').length, 10, '50/10 race must admit strictly 10 orders');
+  assert.equal(race50.filter((r) => r.status === 'rejected').length, 40, '50/10 race must reject 40 orders');
+
+  // Race 3: Raise cap from 10 to 30 (20 remaining slots), fire 100 concurrent checkouts -> strictly 20 succeed
+  const capAreaVer = Number((await freshPool.query(`SELECT version FROM delivery_areas WHERE id = $1`, [capArea.id])).rows[0].version);
+  await geoAdminService.updateDeliveryArea(capArea.id, { maxConcurrentOrders: 30, expectedVersion: capAreaVer }, actor);
+
+  const race100 = await Promise.allSettled(
+    Array.from({ length: 100 }, (_, idx) =>
+      orderService.createOrder({
+        userId: custId,
+        merchantId,
+        items: [{ productId: prodId, quantity: 1 }],
+        paymentMethod: 'Pay on Delivery',
+        placeOfSupplyStateCode: '29',
+        jobSite: { address: `S166 Cap100 ${idx}`, latitude: 14.110, longitude: 79.110 },
+        idempotencyKey: `s166_cap100_${idx}_${Date.now()}`,
+      })
+    )
+  );
+  assert.equal(race100.filter((r) => r.status === 'fulfilled').length, 20, '100/20 race must admit strictly 20 more orders');
+  assert.equal(race100.filter((r) => r.status === 'rejected').length, 80, '100/20 race must reject 80 orders');
+
+  // Race 4: Double cancel idempotency + mid-flight capacity reduction preserves existing orders
+  const sampleFulfilledId = (race50.find((r) => r.status === 'fulfilled') as PromiseFulfilledResult<any>).value.order.id;
+  const dblCancel = await Promise.allSettled([
+    cancellationService.cancelByCustomer({
+      orderId: sampleFulfilledId,
+      userId: custId,
+      reason: 'Double cancel race A',
+      idempotencyKey: `s166_dbl_cancel_same_${Date.now()}`,
+    }),
+    cancellationService.cancelByCustomer({
+      orderId: sampleFulfilledId,
+      userId: custId,
+      reason: 'Double cancel race B',
+      idempotencyKey: `s166_dbl_cancel_other_${Date.now()}`,
+    }),
+  ]);
+  assert.ok(dblCancel.some((r) => r.status === 'fulfilled'), 'At least one cancellation must succeed');
+  const postCancelActiveCnt = Number(
+    (
+      await freshPool.query(
+        `SELECT COUNT(*)::int AS cnt FROM orders
+          WHERE resolved_delivery_area_id = $1 AND status NOT IN ('delivered', 'cancelled', 'returned', 'refunded')`,
+        [capArea.id]
+      )
+    ).rows[0].cnt
+  );
+  assert.equal(postCancelActiveCnt, 29, 'Exactly 29 active orders must remain after cancelling 1 of 30');
+
+  // Reduce cap to 5 while 29 active orders exist -> existing orders stay valid, new checkout blocked
+  await geoAdminService.updateDeliveryArea(capArea.id, { maxConcurrentOrders: 5 }, actor);
+  await assert.rejects(
+    () =>
+      orderService.createOrder({
+        userId: custId,
+        merchantId,
+        items: [{ productId: prodId, quantity: 1 }],
+        paymentMethod: 'Pay on Delivery',
+        placeOfSupplyStateCode: '29',
+        jobSite: { address: 'Over reduced cap', latitude: 14.110, longitude: 79.110 },
+        idempotencyKey: `s166_reduced_cap_${Date.now()}`,
+      }),
+    (err: any) => err?.reasonCode === 'DELIVERY_CAPACITY_EXHAUSTED'
+  );
+
+  // PG16 statement_timeout (57014) + advisory lock release check
+  const timeoutClient = await freshPool.connect();
+  try {
+    await timeoutClient.query('BEGIN');
+    await timeoutClient.query(`SET LOCAL statement_timeout = '50ms'`);
+    await timeoutClient.query(`SELECT pg_advisory_xact_lock(hashtext('s166_timeout_lock_check'))`);
+    await assert.rejects(
+      () => timeoutClient.query(`SELECT pg_sleep(0.25)`),
+      (err: any) => err?.code === '57014',
+      'PG16 statement_timeout must abort slow query with SQLSTATE 57014'
+    );
+    await timeoutClient.query('ROLLBACK');
+  } finally {
+    timeoutClient.release();
+  }
+  const leakedAdvLocks = Number(
+    (
+      await freshPool.query(
+        `SELECT COUNT(*)::int AS cnt FROM pg_locks
+          WHERE locktype = 'advisory'
+            AND database = (SELECT oid FROM pg_database WHERE datname = current_database())`
+      )
+    ).rows[0].cnt
+  );
+  assert.equal(leakedAdvLocks, 0, 'Rolled-back timeout transaction must release all advisory locks cleanly');
+  console.log('✓ [PG16-16.6] Real PG16 50/10 & 100/20 capacity races, overlap lock race, statement_timeout 57014 & zero leaked advisory locks passed.');
+
+  // ---------------------------------------------------------------------------
+  // 4. Multi-Instance Verification: 2 Independent Express Child Processes + Shared PG16 + Redis 7.0.15
+  // ---------------------------------------------------------------------------
+  const multiPw = {
+    migratorPassword: `MInstMig_${crypto.randomBytes(6).toString('hex')}`,
+    appRuntimePassword: `MInstRt_${crypto.randomBytes(6).toString('hex')}`,
+    readOnlyPassword: `MInstRo_${crypto.randomBytes(6).toString('hex')}`,
+  };
+  await provisionLeastPrivilegeRoles(adminPool, freshName, multiPw);
+  await applyPostMigrationRoleGrants(freshPool);
+  const sharedRuntimeUrl = buildRoleConnectionUrl(adminUrl.toString(), 'qcom_app_runtime', multiPw.appRuntimePassword, freshName);
+  const sharedJwtSecret = process.env.JWT_SECRET || 'qcom_ci_test_jwt_secret_token_1234567890';
+
+  const spawnHttpWorker = async (): Promise<{ child: import('node:child_process').ChildProcess; baseUrl: string }> => {
+    const child = fork(scriptPath, [], {
+      env: {
+        ...process.env,
+        QCOM_IT_HTTP_WORKER: '1',
+        NODE_ENV: 'test',
+        FORCE_REDIS: '1',
+        PAYMENT_MODE: 'mock',
+        DATABASE_SSL_MODE: 'disable',
+        DATABASE_URL: sharedRuntimeUrl,
+        REDIS_URL: redisUrl.toString(),
+        JWT_SECRET: sharedJwtSecret,
+        JWT_ACCESS_SECRET: sharedJwtSecret,
+      },
+      stdio: ['ignore', 'inherit', 'inherit', 'ipc'],
+    });
+    const port = await new Promise<number>((resolve, reject) => {
+      child.once('message', (msg: any) => {
+        if (msg?.ready && typeof msg.port === 'number') resolve(msg.port);
+        else reject(new Error('HTTP worker failed to send ready port'));
+      });
+      child.once('error', reject);
+      child.once('exit', (code) => reject(new Error(`HTTP worker exited early with code ${code}`)));
+    });
+    return { child, baseUrl: `http://127.0.0.1:${port}` };
+  };
+
+  const stopWorker = async (w: { child: import('node:child_process').ChildProcess }) => {
+    if (w.child.exitCode === null && w.child.signalCode === null) {
+      if (w.child.connected) w.child.send({ stop: true });
+      else w.child.kill('SIGTERM');
+    }
+    if (w.child.exitCode === null && w.child.signalCode === null) {
+      await new Promise<void>((resolve) => w.child.once('exit', () => resolve()));
+    }
+  };
+
+  const adminRoleRow = (await freshPool.query(`SELECT id FROM roles WHERE code = 'SUPER_ADMIN' LIMIT 1`)).rows[0];
+  await freshPool.query(`INSERT INTO user_roles (user_id, role_id) VALUES ($1, $2) ON CONFLICT DO NOTHING`, [custId, adminRoleRow.id]);
+  const sharedSess = (
+    await freshPool.query(
+      `INSERT INTO auth_sessions (user_id, token_version, status, expires_at)
+       VALUES ($1, 1, 'ACTIVE', NOW() + INTERVAL '2 hours') RETURNING id`,
+      [custId]
+    )
+  ).rows[0].id as string;
+  const adminToken = signAccessToken({ sub: custId, session_id: sharedSess, token_version: 1, roles: ['SUPER_ADMIN'] });
+  const custToken = signAccessToken({ sub: custId, session_id: sharedSess, token_version: 1, roles: ['CUSTOMER'] });
+
+  let workerA = await spawnHttpWorker();
+  let workerB = await spawnHttpWorker();
+  let workerC: { child: import('node:child_process').ChildProcess; baseUrl: string } | null = null;
+  try {
+    const reqJson = async (
+      base: string,
+      method: string,
+      urlPath: string,
+      token: string,
+      body?: unknown,
+      extraHeaders?: Record<string, string>
+    ) => {
+      const r = await fetch(`${base}${urlPath}`, {
+        method,
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}`, ...(extraHeaders || {}) },
+        body: body !== undefined ? JSON.stringify(body) : undefined,
+      });
+      return { status: r.status, data: await r.json().catch(() => ({})) };
+    };
+    const postJson = (base: string, urlPath: string, token: string, body?: unknown, extraHeaders?: Record<string, string>) =>
+      reqJson(base, 'POST', urlPath, token, body, extraHeaders);
+
+    // 8B + 10: Multi-instance overlap race (201 + 409), concurrent boundary publish race, draft activation race,
+    // different-city independence, intentional overlap priority precedence, shared boundary & pg_locks check
+    const [ovlHttpA, ovlHttpB] = await Promise.all([
+      postJson(workerA.baseUrl, '/api/v1/admin/geo/delivery-areas', adminToken, {
+        cityId: s166City.id,
+        zoneId: s166Zone.id,
+        code: 'MINST-OVL-1',
+        name: 'Multi-Instance Ovl 1',
+        status: 'ACTIVE',
+        allowOverlap: false,
+        boundary: { type: 'Polygon', coordinates: [[[79.200, 14.200], [79.210, 14.200], [79.210, 14.210], [79.200, 14.210], [79.200, 14.200]]] },
+      }),
+      postJson(workerB.baseUrl, '/api/v1/admin/geo/delivery-areas', adminToken, {
+        cityId: s166City.id,
+        zoneId: s166Zone.id,
+        code: 'MINST-OVL-2',
+        name: 'Multi-Instance Ovl 2',
+        status: 'ACTIVE',
+        allowOverlap: false,
+        boundary: { type: 'Polygon', coordinates: [[[79.202, 14.202], [79.212, 14.202], [79.212, 14.212], [79.202, 14.212], [79.202, 14.202]]] },
+      }),
+    ]);
+    assert.deepEqual([ovlHttpA.status, ovlHttpB.status].sort((a, b) => a - b), [201, 409]);
+
+    // Adjacent shared-boundary + different-city parallel creation across Process A & Process B
+    const [diffCityA, diffCityB] = await Promise.all([
+      postJson(workerA.baseUrl, '/api/v1/admin/geo/delivery-areas', adminToken, {
+        cityId: s166City.id,
+        zoneId: s166Zone.id,
+        code: 'MINST-ADJ-1',
+        name: 'Adjacent City1 Area',
+        status: 'ACTIVE',
+        allowOverlap: false,
+        boundary: { type: 'Polygon', coordinates: [[[79.220, 14.200], [79.230, 14.200], [79.230, 14.210], [79.220, 14.210], [79.220, 14.200]]] },
+      }),
+      postJson(workerB.baseUrl, '/api/v1/admin/geo/delivery-areas', adminToken, {
+        cityId: s166OtherCity.id,
+        zoneId: s166OtherZone.id,
+        code: 'MINST-CITY2-1',
+        name: 'Independent City2 Area',
+        status: 'ACTIVE',
+        allowOverlap: false,
+        boundary: { type: 'Polygon', coordinates: [[[79.220, 14.200], [79.230, 14.200], [79.230, 14.210], [79.220, 14.210], [79.220, 14.200]]] },
+      }),
+    ]);
+    assert.equal(diffCityA.status, 201);
+    assert.equal(diffCityB.status, 201, 'Independent cities must not block each other under per-city advisory lock');
+
+    const adjArea2 = await postJson(workerB.baseUrl, '/api/v1/admin/geo/delivery-areas', adminToken, {
+      cityId: s166City.id,
+      zoneId: s166Zone.id,
+      code: 'MINST-ADJ-2',
+      name: 'Adjacent Shared Edge Area',
+      status: 'ACTIVE',
+      allowOverlap: false,
+      boundary: { type: 'Polygon', coordinates: [[[79.230, 14.200], [79.240, 14.200], [79.240, 14.210], [79.230, 14.210], [79.230, 14.200]]] },
+    });
+    assert.equal(adjArea2.status, 201, 'Shared boundary (ST_Touches) in same city must succeed cleanly');
+
+    // Concurrent same-city boundary publishing across Process A & Process B trying to expand into each other
+    const pubArea1 = (
+      await postJson(workerA.baseUrl, '/api/v1/admin/geo/delivery-areas', adminToken, {
+        cityId: s166City.id,
+        zoneId: s166Zone.id,
+        code: 'MINST-PUB-1',
+        name: 'Pub Race 1',
+        status: 'ACTIVE',
+        allowOverlap: false,
+        boundary: { type: 'Polygon', coordinates: [[[79.250, 14.200], [79.255, 14.200], [79.255, 14.205], [79.250, 14.205], [79.250, 14.200]]] },
+      })
+    ).data.deliveryArea;
+    const pubArea2 = (
+      await postJson(workerB.baseUrl, '/api/v1/admin/geo/delivery-areas', adminToken, {
+        cityId: s166City.id,
+        zoneId: s166Zone.id,
+        code: 'MINST-PUB-2',
+        name: 'Pub Race 2',
+        status: 'ACTIVE',
+        allowOverlap: false,
+        boundary: { type: 'Polygon', coordinates: [[[79.270, 14.200], [79.275, 14.200], [79.275, 14.205], [79.270, 14.205], [79.270, 14.200]]] },
+      })
+    ).data.deliveryArea;
+    const [pubRaceA, pubRaceB] = await Promise.all([
+      postJson(workerA.baseUrl, `/api/v1/admin/geo/delivery-areas/${pubArea1.id}/boundary`, adminToken, {
+        reason: 'Expand to overlapping center',
+        boundary: { type: 'Polygon', coordinates: [[[79.250, 14.200], [79.266, 14.200], [79.266, 14.205], [79.250, 14.205], [79.250, 14.200]]] },
+      }),
+      postJson(workerB.baseUrl, `/api/v1/admin/geo/delivery-areas/${pubArea2.id}/boundary`, adminToken, {
+        reason: 'Expand into same center',
+        boundary: { type: 'Polygon', coordinates: [[[79.260, 14.200], [79.275, 14.200], [79.275, 14.205], [79.260, 14.205], [79.260, 14.200]]] },
+      }),
+    ]);
+    assert.deepEqual([pubRaceA.status, pubRaceB.status].sort((a, b) => a - b), [200, 409]);
+
+    // Concurrent DRAFT -> ACTIVE area activation across Process A & Process B -> [200, 409]
+    const draft1 = (
+      await postJson(workerA.baseUrl, '/api/v1/admin/geo/delivery-areas', adminToken, {
+        cityId: s166City.id,
+        zoneId: s166Zone.id,
+        code: 'MINST-DRF-1',
+        name: 'Draft Overlap 1',
+        status: 'DRAFT',
+        allowOverlap: false,
+        boundary: { type: 'Polygon', coordinates: [[[79.280, 14.200], [79.286, 14.200], [79.286, 14.206], [79.280, 14.206], [79.280, 14.200]]] },
+      })
+    ).data.deliveryArea;
+    const draft2 = (
+      await postJson(workerB.baseUrl, '/api/v1/admin/geo/delivery-areas', adminToken, {
+        cityId: s166City.id,
+        zoneId: s166Zone.id,
+        code: 'MINST-DRF-2',
+        name: 'Draft Overlap 2',
+        status: 'DRAFT',
+        allowOverlap: false,
+        boundary: { type: 'Polygon', coordinates: [[[79.282, 14.202], [79.288, 14.202], [79.288, 14.208], [79.282, 14.208], [79.282, 14.202]]] },
+      })
+    ).data.deliveryArea;
+    const [actA, actB] = await Promise.all([
+      postJson(workerA.baseUrl, `/api/v1/admin/geo/delivery-areas/${draft1.id}/status`, adminToken, { status: 'ACTIVE', reason: 'Activate A' }),
+      postJson(workerB.baseUrl, `/api/v1/admin/geo/delivery-areas/${draft2.id}/status`, adminToken, { status: 'ACTIVE', reason: 'Activate B' }),
+    ]);
+    assert.deepEqual([actA.status, actB.status].sort((a, b) => a - b), [200, 409]);
+
+    // Intentional overlaps (allowOverlap=true) + priority precedence
+    const intOvlLowPrio = (
+      await postJson(workerA.baseUrl, '/api/v1/admin/geo/delivery-areas', adminToken, {
+        cityId: s166City.id,
+        zoneId: s166Zone.id,
+        code: 'MINST-INTOVL-20',
+        name: 'Intentional Ovl Prio 20',
+        status: 'ACTIVE',
+        allowOverlap: true,
+        priority: 20,
+        boundary: { type: 'Polygon', coordinates: [[[79.400, 14.400], [79.410, 14.400], [79.410, 14.410], [79.400, 14.410], [79.400, 14.400]]] },
+      })
+    ).data.deliveryArea;
+    const intOvlHighPrio = (
+      await postJson(workerB.baseUrl, '/api/v1/admin/geo/delivery-areas', adminToken, {
+        cityId: s166City.id,
+        zoneId: s166Zone.id,
+        code: 'MINST-INTOVL-5',
+        name: 'Intentional Ovl Prio 5',
+        status: 'ACTIVE',
+        allowOverlap: true,
+        priority: 5,
+        boundary: { type: 'Polygon', coordinates: [[[79.402, 14.402], [79.412, 14.402], [79.412, 14.412], [79.402, 14.412], [79.402, 14.402]]] },
+      })
+    ).data.deliveryArea;
+    await postJson(workerA.baseUrl, `/api/v1/admin/geo/delivery-areas/${intOvlLowPrio.id}/stores`, adminToken, { merchantId, maxDeliveryDistanceMeters: 80000 });
+    await postJson(workerB.baseUrl, `/api/v1/admin/geo/delivery-areas/${intOvlHighPrio.id}/stores`, adminToken, { merchantId, maxDeliveryDistanceMeters: 80000 });
+    const prioWin = await postJson(workerA.baseUrl, '/api/v1/serviceability/check', custToken, { latitude: 14.405, longitude: 79.405, bypassCache: true });
+    assert.equal(prioWin.data.serviceable, true);
+    assert.equal(prioWin.data.deliveryArea.id, intOvlHighPrio.id, 'Intentional overlap must deterministically select priority ASC winner');
+
+    // Dedicated multi-instance area (capacity = 2) shared by Process A and Process B
+    const miAreaRes = await postJson(workerA.baseUrl, '/api/v1/admin/geo/delivery-areas', adminToken, {
+      cityId: s166City.id,
+      zoneId: s166Zone.id,
+      code: 'MINST-AREA-CAP2',
+      name: 'Multi-Instance Cap 2 Area',
+      status: 'ACTIVE',
+      maxConcurrentOrders: 2,
+      boundary: { type: 'Polygon', coordinates: [[[79.300, 14.300], [79.310, 14.300], [79.310, 14.310], [79.300, 14.310], [79.300, 14.300]]] },
+    });
+    assert.equal(miAreaRes.status, 201);
+    const miAreaId = miAreaRes.data.deliveryArea.id as string;
+    const miAssign = await postJson(workerB.baseUrl, `/api/v1/admin/geo/delivery-areas/${miAreaId}/stores`, adminToken, {
+      merchantId,
+      priorityRank: 1,
+      maxDeliveryDistanceMeters: 80000,
+    });
+    assert.equal(miAssign.status, 201);
+
+    // 8C: Concurrent PATCH on same deliveryArea with identical expectedVersion across Process A & Process B -> [200, 409]
+    const curVer = Number((await freshPool.query(`SELECT version FROM delivery_areas WHERE id = $1`, [miAreaId])).rows[0].version);
+    const [verRaceA, verRaceB] = await Promise.all([
+      reqJson(workerA.baseUrl, 'PATCH', `/api/v1/admin/geo/delivery-areas/${miAreaId}`, adminToken, { baseSlaMinutes: 18, expectedVersion: curVer }),
+      reqJson(workerB.baseUrl, 'PATCH', `/api/v1/admin/geo/delivery-areas/${miAreaId}`, adminToken, { baseSlaMinutes: 22, expectedVersion: curVer }),
+    ]);
+    assert.deepEqual([verRaceA.status, verRaceB.status].sort((a, b) => a - b), [200, 409]);
+    const verConflictBody = [verRaceA, verRaceB].find((r) => r.status === 409)?.data;
+    assert.equal(verConflictBody?.error, 'VERSION_CONFLICT');
+
+    // 8G: Cross-instance cache warm (Process A) + Simultaneous Suspend (Process B) vs Checkout (Process A) (8D)
+    const warm1 = await postJson(workerA.baseUrl, '/api/v1/serviceability/check', custToken, { latitude: 14.305, longitude: 79.305 });
+    const warm2 = await postJson(workerA.baseUrl, '/api/v1/serviceability/check', custToken, { latitude: 14.305, longitude: 79.305 });
+    assert.equal(warm1.data.serviceable, true);
+    assert.equal(warm2.data.cacheHit, true);
+
+    const suspB = await postJson(workerB.baseUrl, `/api/v1/admin/geo/delivery-areas/${miAreaId}/status`, adminToken, {
+      status: 'SUSPENDED',
+      reason: 'Cross-instance invalidation',
+    });
+    assert.equal(suspB.status, 200);
+    const checkAfterSuspA = await postJson(workerA.baseUrl, '/api/v1/serviceability/check', custToken, { latitude: 14.305, longitude: 79.305 });
+    assert.equal(checkAfterSuspA.data.serviceable, false);
+    assert.equal(checkAfterSuspA.data.reasonCode, 'DELIVERY_AREA_INACTIVE');
+    const checkoutAfterSuspA = await postJson(
+      workerA.baseUrl,
+      '/api/v1/orders/create',
+      custToken,
+      {
+        merchantId,
+        items: [{ productId: prodId, quantity: 1 }],
+        paymentMethod: 'Pay on Delivery',
+        placeOfSupplyStateCode: '29',
+        deliveryLocation: { address: 'Suspended race check', latitude: 14.305, longitude: 79.305 },
+      },
+      { 'Idempotency-Key': `mi_susp_chk_${Date.now()}` }
+    );
+    assert.equal(checkoutAfterSuspA.status, 422);
+
+    // Reactivate via Process A & simulate Store Assignment Pause (Process B) vs Checkout (Process A) (8E)
+    await postJson(workerA.baseUrl, `/api/v1/admin/geo/delivery-areas/${miAreaId}/status`, adminToken, {
+      status: 'ACTIVE',
+      reason: 'Resume for store pause check',
+    });
+    const pauseStoreB = await reqJson(
+      workerB.baseUrl,
+      'PATCH',
+      `/api/v1/admin/geo/delivery-areas/${miAreaId}/stores/${merchantId}`,
+      adminToken,
+      { status: 'PAUSED' }
+    );
+    assert.equal(pauseStoreB.status, 200);
+    const chkPausedStoreA = await postJson(workerA.baseUrl, '/api/v1/serviceability/check', custToken, { latitude: 14.305, longitude: 79.305 });
+    assert.equal(chkPausedStoreA.data.serviceable, false);
+    assert.equal(chkPausedStoreA.data.reasonCode, 'STORE_UNAVAILABLE');
+    await reqJson(
+      workerA.baseUrl,
+      'PATCH',
+      `/api/v1/admin/geo/delivery-areas/${miAreaId}/stores/${merchantId}`,
+      adminToken,
+      { status: 'ACTIVE' }
+    );
+
+    // 8H: Delete Redis geo:catalog_version while Process A & Process B stay alive -> immediate clean recovery & stale fence
+    const redisCli = await waitForRealRedis(redisModule);
+    await redisCli.del('geo:catalog_version');
+    const postDelCheckA = await postJson(workerA.baseUrl, '/api/v1/serviceability/check', custToken, { latitude: 14.305, longitude: 79.305 });
+    assert.equal(postDelCheckA.data.serviceable, true, 'Multi-instance serviceability recovers cleanly after Redis geo:catalog_version loss');
+
+    // Section 3 on Real PG16 + 2 Processes: DELETE /api/admin/sellers/:id (403, 400, 404, SUSPENDED, geo reject, reactivate)
+    assert.equal((await reqJson(workerA.baseUrl, 'DELETE', `/api/admin/sellers/${merchantId}`, custToken)).status, 403);
+    assert.equal((await reqJson(workerA.baseUrl, 'DELETE', `/api/admin/sellers/not-a-uuid`, adminToken)).status, 400);
+    assert.equal((await reqJson(workerA.baseUrl, 'DELETE', `/api/admin/sellers/${crypto.randomUUID()}`, adminToken)).status, 404);
+    const realPgSellerDel = await reqJson(workerA.baseUrl, 'DELETE', `/api/admin/sellers/${merchantId}`, adminToken, {
+      reason: 'Real PG16 maintenance deactivation',
+    });
+    assert.equal(realPgSellerDel.status, 200, 'DELETE /api/admin/sellers/:id must succeed under real PG16 CHECK constraint');
+    assert.equal(realPgSellerDel.data.status, 'SUSPENDED');
+    const svcDuringSellerDelB = await postJson(workerB.baseUrl, '/api/v1/serviceability/check', custToken, { latitude: 14.305, longitude: 79.305 });
+    assert.equal(svcDuringSellerDelB.data.serviceable, false);
+    assert.equal(svcDuringSellerDelB.data.reasonCode, 'STORE_UNAVAILABLE');
+    const realPgSellerReact = await postJson(workerB.baseUrl, `/api/admin/sellers/${merchantId}/reactivate`, adminToken, {});
+    assert.equal(realPgSellerReact.status, 200);
+    assert.equal(realPgSellerReact.data.status, 'ACTIVE');
+
+    // 8A: Multi-instance concurrent checkout race (5 on Process A + 5 on Process B for capacity=2 -> strictly 2 succeed)
+    const miCheckouts = await Promise.all(
+      Array.from({ length: 10 }, (_, idx) => {
+        const target = idx % 2 === 0 ? workerA.baseUrl : workerB.baseUrl;
+        return postJson(
+          target,
+          '/api/v1/orders/create',
+          custToken,
+          {
+            merchantId,
+            items: [{ productId: prodId, quantity: 1 }],
+            paymentMethod: 'Pay on Delivery',
+            placeOfSupplyStateCode: '29',
+            deliveryLocation: { address: `MI Slot ${idx}`, latitude: 14.305, longitude: 79.305 },
+          },
+          { 'Idempotency-Key': `mi_cap2_${idx}_${Date.now()}` }
+        );
+      })
+    );
+    const miOk = miCheckouts.filter((r) => r.status === 200);
+    const miRej = miCheckouts.filter((r) => r.status !== 200);
+    assert.equal(miOk.length, 2, `Cross-instance cap=2 race must admit strictly 2 orders, got ${miOk.length}`);
+    assert.equal(miRej.length, 8, 'Remaining 8 cross-instance checkouts must be rejected');
+
+    // 8F: Dual-process simultaneous cancellation of the SAME order -> stock released strictly once, capacity decrements once
+    const raceOrderId = miOk[0].data.order.id as string;
+    const [canA, canB] = await Promise.all([
+      postJson(workerA.baseUrl, `/api/v1/orders/${raceOrderId}/cancel`, custToken, { reason: 'Dual proc cancel A' }, { 'Idempotency-Key': `dp_can_a_${Date.now()}` }),
+      postJson(workerB.baseUrl, `/api/v1/orders/${raceOrderId}/cancel`, custToken, { reason: 'Dual proc cancel B' }, { 'Idempotency-Key': `dp_can_b_${Date.now()}` }),
+    ]);
+    assert.ok([canA.status, canB.status].includes(200), 'One dual-process cancel must succeed');
+    const miActiveAfterCan = Number(
+      (
+        await freshPool.query(
+          `SELECT COUNT(*)::int AS cnt FROM orders
+            WHERE resolved_delivery_area_id = $1 AND status NOT IN ('delivered', 'cancelled', 'returned', 'refunded')`,
+          [miAreaId]
+        )
+      ).rows[0].cnt
+    );
+    assert.equal(miActiveAfterCan, 1, 'Dual-process cancel must leave strictly 1 active order (never double-release)');
+
+    // 9 across 2 Independent Processes: 50/10 and 100/20 HTTP checkouts split across workerA & workerB
+    const miScaleArea = (
+      await postJson(workerA.baseUrl, '/api/v1/admin/geo/delivery-areas', adminToken, {
+        cityId: s166City.id,
+        zoneId: s166Zone.id,
+        code: 'MINST-SCALE-AREA',
+        name: 'Multi-Instance 50/10 & 100/20 Area',
+        status: 'ACTIVE',
+        maxConcurrentOrders: 10,
+        boundary: { type: 'Polygon', coordinates: [[[79.500, 14.500], [79.520, 14.500], [79.520, 14.520], [79.500, 14.520], [79.500, 14.500]]] },
+      })
+    ).data.deliveryArea;
+    await postJson(workerB.baseUrl, `/api/v1/admin/geo/delivery-areas/${miScaleArea.id}/stores`, adminToken, {
+      merchantId,
+      priorityRank: 1,
+      maxDeliveryDistanceMeters: 150000,
+    });
+    const mi50Res = await Promise.all(
+      Array.from({ length: 50 }, (_, idx) =>
+        postJson(
+          idx % 2 === 0 ? workerA.baseUrl : workerB.baseUrl,
+          '/api/v1/orders/create',
+          custToken,
+          {
+            merchantId,
+            items: [{ productId: prodId, quantity: 1 }],
+            paymentMethod: 'Pay on Delivery',
+            placeOfSupplyStateCode: '29',
+            deliveryLocation: { address: `MI 50/10 #${idx}`, latitude: 14.510, longitude: 79.510 },
+          },
+          { 'Idempotency-Key': `mi_50_10_${idx}_${Date.now()}` }
+        )
+      )
+    );
+    assert.equal(mi50Res.filter((r) => r.status === 200).length, 10, '2-process 50/10 race must admit strictly 10 HTTP orders');
+    assert.equal(
+      Number((await freshPool.query(`SELECT COUNT(*)::int AS cnt FROM orders WHERE resolved_delivery_area_id = $1`, [miScaleArea.id])).rows[0].cnt),
+      10
+    );
+    await reqJson(workerB.baseUrl, 'PATCH', `/api/v1/admin/geo/delivery-areas/${miScaleArea.id}`, adminToken, { maxConcurrentOrders: 30 });
+    const mi100Res = await Promise.all(
+      Array.from({ length: 100 }, (_, idx) =>
+        postJson(
+          idx % 2 === 0 ? workerA.baseUrl : workerB.baseUrl,
+          '/api/v1/orders/create',
+          custToken,
+          {
+            merchantId,
+            items: [{ productId: prodId, quantity: 1 }],
+            paymentMethod: 'Pay on Delivery',
+            placeOfSupplyStateCode: '29',
+            deliveryLocation: { address: `MI 100/20 #${idx}`, latitude: 14.510, longitude: 79.510 },
+          },
+          { 'Idempotency-Key': `mi_100_20_${idx}_${Date.now()}` }
+        )
+      )
+    );
+    assert.equal(mi100Res.filter((r) => r.status === 200).length, 20, '2-process 100/20 race must admit strictly 20 additional HTTP orders');
+    assert.equal(
+      Number((await freshPool.query(`SELECT COUNT(*)::int AS cnt FROM orders WHERE resolved_delivery_area_id = $1`, [miScaleArea.id])).rows[0].cnt),
+      30
+    );
+
+    // 8K: Process restart while durable online reservation exists in PG16 (Dedicated cap=1 area -> kill workerB -> spawn workerC)
+    const miRestartArea = (
+      await postJson(workerA.baseUrl, '/api/v1/admin/geo/delivery-areas', adminToken, {
+        cityId: s166City.id,
+        zoneId: s166Zone.id,
+        code: 'MINST-RESTART-CAP1',
+        name: 'Multi-Instance Worker Restart Area',
+        status: 'ACTIVE',
+        maxConcurrentOrders: 1,
+        boundary: { type: 'Polygon', coordinates: [[[79.600, 14.600], [79.610, 14.600], [79.610, 14.610], [79.600, 14.610], [79.600, 14.600]]] },
+      })
+    ).data.deliveryArea;
+    await postJson(workerB.baseUrl, `/api/v1/admin/geo/delivery-areas/${miRestartArea.id}/stores`, adminToken, {
+      merchantId,
+      priorityRank: 1,
+      maxDeliveryDistanceMeters: 200000,
+    });
+    const resOrdB = await postJson(
+      workerB.baseUrl,
+      '/api/v1/orders/create',
+      custToken,
+      {
+        merchantId,
+        items: [{ productId: prodId, quantity: 1 }],
+        paymentMethod: 'Instant UPI',
+        placeOfSupplyStateCode: '29',
+        deliveryLocation: { address: 'Restart Durability Slot', latitude: 14.605, longitude: 79.605 },
+      },
+      { 'Idempotency-Key': `mi_restart_slot_${Date.now()}` }
+    );
+    assert.equal(resOrdB.status, 200);
+    await stopWorker(workerB);
+    workerC = await spawnHttpWorker();
+    const blockedAfterRestartC = await postJson(
+      workerC.baseUrl,
+      '/api/v1/orders/create',
+      custToken,
+      {
+        merchantId,
+        items: [{ productId: prodId, quantity: 1 }],
+        paymentMethod: 'Pay on Delivery',
+        placeOfSupplyStateCode: '29',
+        deliveryLocation: { address: 'Blocked by durable reservation after restart', latitude: 14.605, longitude: 79.605 },
+      },
+      { 'Idempotency-Key': `mi_restart_blocked_${Date.now()}` }
+    );
+    assert.equal(blockedAfterRestartC.status, 422, 'Replacement workerC must honor durable reservation left by terminated workerB');
+
+    const advAfterMi = Number(
+      (
+        await freshPool.query(
+          `SELECT COUNT(*)::int AS cnt FROM pg_locks
+            WHERE locktype = 'advisory'
+              AND database = (SELECT oid FROM pg_database WHERE datname = current_database())`
+        )
+      ).rows[0].cnt
+    );
+    assert.equal(advAfterMi, 0, 'Zero advisory locks may remain after multi-instance geo suite');
+
+    console.log('✓ [PG16-16.6] Multi-instance (2 Express workers + restart workerC + PG16 + Redis 7.0.15) scenarios 8A-8K, 50/10, 100/20 & seller DELETE passed.');
+  } finally {
+    await stopWorker(workerA);
+    await stopWorker(workerB);
+    if (workerC) await stopWorker(workerC);
+  }
+
+  // ---------------------------------------------------------------------------
+  // 5. Unforced PG 16 Spatial Query Planner & Scale Benchmarks (220 -> 1,000 -> 10,000 Polygons, NO enable_seqscan=off)
+  // ---------------------------------------------------------------------------
+  const collectPlanDetails = (
+    node: any,
+    out: { nodes: string[]; indexes: string[]; sharedHit: number; sharedRead: number; actualRows: number } = {
+      nodes: [],
+      indexes: [],
+      sharedHit: 0,
+      sharedRead: 0,
+      actualRows: 0,
+    }
+  ) => {
+    if (!node || typeof node !== 'object') return out;
+    if (node['Node Type']) out.nodes.push(String(node['Node Type']));
+    if (node['Index Name']) out.indexes.push(String(node['Index Name']));
+    if (typeof node['Shared Hit Blocks'] === 'number') out.sharedHit = Math.max(out.sharedHit, node['Shared Hit Blocks']);
+    if (typeof node['Shared Read Blocks'] === 'number') out.sharedRead = Math.max(out.sharedRead, node['Shared Read Blocks']);
+    if (out.actualRows === 0 && typeof node['Actual Rows'] === 'number') out.actualRows = node['Actual Rows'];
+    if (Array.isArray(node['Plans'])) {
+      for (const child of node['Plans']) collectPlanDetails(child, out);
+    }
+    return out;
+  };
+
+  let seededPolyTotal = Number((await freshPool.query(`SELECT COUNT(*)::int AS cnt FROM geographic_boundary_versions WHERE geom IS NOT NULL`)).rows[0].cnt);
+  const insertSyntheticPolygonBatch = async (startIdx: number, count: number): Promise<Array<{ lat: number; lng: number }>> => {
+    const pts: Array<{ lat: number; lng: number }> = [];
+    const codes: string[] = [];
+    const names: string[] = [];
+    const minLats: number[] = [];
+    const minLngs: number[] = [];
+    const maxLats: number[] = [];
+    const maxLngs: number[] = [];
+    const geojsons: string[] = [];
+    const hashes: string[] = [];
+    const cLats: number[] = [];
+    const cLngs: number[] = [];
+
+    for (let k = 0; k < count; k++) {
+      const idx = startIdx + k;
+      const row = Math.floor(idx / 100);
+      const col = idx % 100;
+      const minLng = Number((80.0 + col * 0.02).toFixed(4));
+      const minLat = Number((15.0 + row * 0.02).toFixed(4));
+      const maxLng = Number((minLng + 0.015).toFixed(4));
+      const maxLat = Number((minLat + 0.015).toFixed(4));
+      const cLat = Number(((minLat + maxLat) / 2).toFixed(4));
+      const cLng = Number(((minLng + maxLng) / 2).toFixed(4));
+      const gj = JSON.stringify({
+        type: 'MultiPolygon',
+        coordinates: [[[[minLng, minLat], [maxLng, minLat], [maxLng, maxLat], [minLng, maxLat], [minLng, minLat]]]],
+      });
+      codes.push(`S166-SCALE-${idx}`);
+      names.push(`S166 Scale ${idx}`);
+      minLats.push(minLat);
+      minLngs.push(minLng);
+      maxLats.push(maxLat);
+      maxLngs.push(maxLng);
+      geojsons.push(gj);
+      hashes.push(crypto.createHash('sha256').update(gj).digest('hex'));
+      cLats.push(cLat);
+      cLngs.push(cLng);
+      if (k < 60) pts.push({ lat: cLat, lng: cLng });
+    }
+
+    const client = await freshPool.connect();
+    try {
+      await client.query('BEGIN');
+      await client.query(
+        `WITH batch AS (
+           SELECT * FROM unnest(
+             $1::text[], $2::text[],
+             $3::double precision[], $4::double precision[], $5::double precision[], $6::double precision[],
+             $7::text[], $8::text[], $9::double precision[], $10::double precision[]
+           ) AS t(code, name, min_lat, min_lng, max_lat, max_lng, gj_text, sha, clat, clng)
+         ),
+         ins_areas AS (
+           INSERT INTO delivery_areas (
+             city_id, zone_id, code, name, status, priority, allow_overlap,
+             bbox_min_lat, bbox_min_lng, bbox_max_lat, bbox_max_lng
+           )
+           SELECT $11, $12, code, name, 'ACTIVE', 100, FALSE, min_lat, min_lng, max_lat, max_lng
+             FROM batch
+           RETURNING id, code
+         ),
+         ins_bvs AS (
+           INSERT INTO geographic_boundary_versions (
+             delivery_area_id, version_number, geometry_type, geojson, geojson_sha256,
+             bbox_min_lng, bbox_min_lat, bbox_max_lng, bbox_max_lat,
+             centroid_lat, centroid_lng, vertex_count, area_sq_meters,
+             geom, geog, centroid_geog
+           )
+           SELECT ia.id, 1, 'MultiPolygon', b.gj_text::jsonb, b.sha,
+                  b.min_lng, b.min_lat, b.max_lng, b.max_lat,
+                  b.clat, b.clng, 5, 2500000,
+                  ST_Multi(ST_SetSRID(ST_GeomFromGeoJSON(b.gj_text), 4326)),
+                  ST_Multi(ST_SetSRID(ST_GeomFromGeoJSON(b.gj_text), 4326))::geography,
+                  ST_Centroid(ST_Multi(ST_SetSRID(ST_GeomFromGeoJSON(b.gj_text), 4326)))::geography
+             FROM batch b
+             JOIN ins_areas ia ON ia.code = b.code
+           RETURNING id, delivery_area_id
+         ),
+         upd_areas AS (
+           UPDATE delivery_areas da
+              SET active_boundary_version_id = ib.id
+             FROM ins_bvs ib
+            WHERE da.id = ib.delivery_area_id
+         )
+         INSERT INTO store_delivery_area_assignments (delivery_area_id, merchant_id, priority_rank, max_delivery_distance_meters, status)
+         SELECT delivery_area_id, $13, 1, 1000000, 'ACTIVE'
+           FROM ins_bvs`,
+        [codes, names, minLats, minLngs, maxLats, maxLngs, geojsons, hashes, cLats, cLngs, s166City.id, s166Zone.id, merchantId]
+      );
+      await client.query('COMMIT');
+    } catch (err) {
+      await client.query('ROLLBACK');
+      throw err;
+    } finally {
+      client.release();
+    }
+    return pts;
+  };
+
+  let scaleOffset = 0;
+  for (const targetCount of [220, 1000, 10000]) {
+    let samplePts: Array<{ lat: number; lng: number }> = [];
+    if (seededPolyTotal < targetCount) {
+      const toAdd = targetCount - seededPolyTotal;
+      samplePts = await insertSyntheticPolygonBatch(scaleOffset, toAdd);
+      scaleOffset += toAdd;
+      seededPolyTotal += toAdd;
+    } else {
+      const existingPt = (
+        await freshPool.query(
+          `SELECT gbv.centroid_lat AS lat, gbv.centroid_lng AS lng
+             FROM delivery_areas da
+             JOIN geographic_boundary_versions gbv ON gbv.id = da.active_boundary_version_id
+            WHERE da.code LIKE 'PG16-BENCH-%'
+              AND da.status = 'ACTIVE'
+              AND gbv.geom IS NOT NULL
+            LIMIT 30`
+        )
+      ).rows;
+      samplePts = existingPt.map((r: any) => ({ lat: Number(r.lat), lng: Number(r.lng) }));
+    }
+
+    await freshPool.query(`ANALYZE geographic_boundary_versions`);
+    await freshPool.query(`ANALYZE delivery_areas`);
+    await freshPool.query(`ANALYZE store_delivery_area_assignments`);
+
+    const probePt = samplePts[0];
+    // STRICTLY UNFORCED query planner check: NO enable_seqscan = off!
+    const unforcedExplain = await freshPool.query(
+      `EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON)
+       SELECT da.id, da.code
+         FROM delivery_areas da
+         JOIN cities c ON c.id = da.city_id
+         JOIN operational_zones z ON z.id = da.zone_id
+         JOIN geographic_boundary_versions gbv ON gbv.id = da.active_boundary_version_id
+        WHERE gbv.geom IS NOT NULL
+          AND ST_Covers(gbv.geom, ST_SetSRID(ST_MakePoint($2, $1), 4326))
+        ORDER BY
+          CASE WHEN c.status = 'ACTIVE' AND z.status = 'ACTIVE' AND da.status = 'ACTIVE' THEN 0 ELSE 1 END ASC,
+          da.priority ASC,
+          da.id ASC
+        LIMIT 10`,
+      [probePt.lat, probePt.lng]
+    );
+    const planRoot = unforcedExplain.rows[0]?.['QUERY PLAN']?.[0];
+    const planInfo = collectPlanDetails(planRoot?.Plan);
+    const planTimeMs = Number(planRoot?.['Planning Time'] || 0);
+    const planExecMs = Number(planRoot?.['Execution Time'] || 0);
+    console.log(
+      `[PG16-16.6 UNFORCED PLAN @ ${seededPolyTotal} polygons] planningMs=${planTimeMs} execMs=${planExecMs} actualRows=${planInfo.actualRows} sharedHit=${planInfo.sharedHit} sharedRead=${planInfo.sharedRead} indexes=${JSON.stringify(
+        Array.from(new Set(planInfo.indexes))
+      )} nodes=${JSON.stringify(Array.from(new Set(planInfo.nodes)))}`
+    );
+
+    if (targetCount >= 1000) {
+      assert.ok(
+        planInfo.indexes.includes('idx_geo_boundary_versions_geom_gist'),
+        `Normal PG16 planner at ${targetCount} polygons must use idx_geo_boundary_versions_geom_gist without enable_seqscan=off`
+      );
+    }
+
+    // Measure uncached cold & warm concurrent latencies
+    const benchLatencies: number[] = [];
+    const totalCalls = 48;
+    const conc = 12;
+    const benchT0 = performance.now();
+    for (let off = 0; off < totalCalls; off += conc) {
+      await Promise.all(
+        Array.from({ length: Math.min(conc, totalCalls - off) }, async (_, j) => {
+          const p = samplePts[(off + j) % samplePts.length];
+          const t0 = performance.now();
+          const res = await serviceabilityService.checkServiceability({
+            latitude: p.lat,
+            longitude: p.lng,
+            bypassCache: true,
+          });
+          benchLatencies.push(performance.now() - t0);
+          assert.equal(res.serviceable, true, `Scale ${targetCount} point (${p.lat}, ${p.lng}) must be serviceable`);
+        })
+      );
+    }
+    const wallMs = performance.now() - benchT0;
+    benchLatencies.sort((a, b) => a - b);
+    const pctAt = (p: number) => Number(benchLatencies[Math.min(benchLatencies.length - 1, Math.floor((p / 100) * benchLatencies.length))].toFixed(2));
+    const rps = Number(((totalCalls / Math.max(wallMs, 1)) * 1000).toFixed(1));
+    console.log(
+      `[PG16-16.6 SCALE BENCH @ ${seededPolyTotal} polygons] calls=${totalCalls} wallMs=${wallMs.toFixed(1)} p50=${pctAt(50)}ms p95=${pctAt(95)}ms p99=${pctAt(99)}ms rps=${rps}`
+    );
+  }
+
+  console.log('✓ [PG16-16.6] Unforced PG16 query planner & 220/1,000/10,000 polygon benchmarks verified.');
+}
+
 async function runSuite(): Promise<void> {
   const adminUrl = assertLoopbackUrl(databaseUrlValue, 'QCOM_IT_POSTGRES_URL');
   assertDedicatedService(adminUrl, 'QCOM_IT_POSTGRES_URL', '55432', 'qcom_it_admin');
@@ -3581,6 +4742,10 @@ async function runSuite(): Promise<void> {
 }
 
 async function main(): Promise<void> {
+  if (process.env.QCOM_IT_HTTP_WORKER) {
+    await runHttpServerWorker();
+    return;
+  }
   if (process.env.QCOM_IT_REDIS_WORKER) {
     try {
       const admitted = await runRedisWorker(

@@ -28,7 +28,7 @@ Production **MUST NOT** run API traffic under a database owner, migrator, or sup
    docker build -f QCOM/backend/Dockerfile -t qcom-backend:<tag> QCOM/backend
    ```
 2. API containers (`node dist/src/server.js`) **never** execute schema migrations automatically during boot.
-3. Run migrations strictly in a dedicated pre-rollout deployment step using `DATABASE_MIGRATION_URL`:
+3. On a fresh database (where `postgis` is not yet installed and `PUBLIC` lacks `CREATE` on `public`), run `prepareMigratorSchemaAndExtensions()` / `provision-db-roles.ts` as DB superuser/admin first so `CREATE EXTENSION IF NOT EXISTS "postgis"` (`>= 3.4`) and `schema public` ownership are granted before `NOSUPERUSER` `qcom_migrator` executes migrations `001–036`:
    ```bash
    DATABASE_MIGRATION_URL="postgresql://qcom_migrator:***@<db-host>:5432/qcom_prod" \
    npm --prefix QCOM/backend run db:migrate:prod
@@ -71,9 +71,9 @@ Production **MUST NOT** run API traffic under a database owner, migrator, or sup
 
 ## 6. Rollback & Pre-Cutover Production Readiness Checklist
 
-- Before rolling back application code, confirm whether any forward migration altered schema destructively (QCOM migrations `001–035` are strictly additive/forward-only). Restore from the pre-migration snapshot/PITR timestamp (`Runbook 08` / `Runbook 12`) if schema rollback is required.
+- Before rolling back application code, confirm whether any forward migration altered schema destructively (QCOM migrations `001–036` are strictly additive/forward-only). Restore from the pre-migration snapshot/PITR timestamp (`Runbook 08` / `Runbook 12`) if schema rollback is required.
 - Live production cutover prerequisites (current status: **STAGING ONLY until satisfied**):
-  1. Managed PostgreSQL 16 Multi-AZ with PostGIS (`>= 3.4`), `NOSUPERUSER` separated roles (`qcom_migrator`, `qcom_app_runtime`, `qcom_readonly`), `DATABASE_SSL_REJECT_UNAUTHORIZED=true`, automated daily snapshots, and off-region encrypted WAL PITR.
+  1. Managed PostgreSQL 16 Multi-AZ with PostGIS (`>= 3.4` pre-authorized/installed by DB admin before `qcom_migrator` runs `035–036`), `NOSUPERUSER` separated roles (`qcom_migrator`, `qcom_app_runtime`, `qcom_readonly`), `DATABASE_SSL_REJECT_UNAUTHORIZED=true`, automated daily snapshots, and off-region encrypted WAL PITR.
   2. Managed Redis HA Cluster (`>= 7.0.15`) over `rediss://` with auth enabled.
   3. External alert sink provisioned (`ALERT_WEBHOOK_URL` + `ALERT_WEBHOOK_SECRET`) + on-call paging verified live.
   4. Legal/DPO sign-off on DPDP privacy notice copy, grievance officer workflow, and retention policy.

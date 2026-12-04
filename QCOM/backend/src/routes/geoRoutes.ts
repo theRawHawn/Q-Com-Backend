@@ -29,10 +29,58 @@ function isStoreScopedActor(req: Request): boolean {
 
 function getAllowedCityScope(req: Request): string[] | null {
   const scope = (req.auth as any)?.allowedCityIds;
-  if (Array.isArray(scope) && scope.length > 0 && !req.auth?.isSuperAdmin && !req.auth?.roles?.includes('SUPER_ADMIN')) {
+  if (Array.isArray(scope) && !req.auth?.isSuperAdmin && !req.auth?.roles?.includes('SUPER_ADMIN')) {
     return scope.map(String);
   }
   return null;
+}
+
+function assertUuidParam(res: Response, value: unknown, fieldName: string): value is string {
+  if (typeof value !== 'string' || !UUID_REGEX.test(value)) {
+    res.status(400).json({
+      success: false,
+      error: 'INVALID_ID',
+      message: `${fieldName} must be a valid UUID.`,
+    });
+    return false;
+  }
+  return true;
+}
+
+async function enforceZoneCityScope(req: Request, res: Response, zoneId: string): Promise<boolean> {
+  if (!assertUuidParam(res, zoneId, 'zoneId')) return false;
+  const cityScope = getAllowedCityScope(req);
+  if (!cityScope) return true;
+  const zoneCityId = await geoAdminService.getZoneCityId(zoneId);
+  if (!zoneCityId) {
+    res.status(404).json({ success: false, error: 'ZONE_NOT_FOUND', message: `Operational zone '${zoneId}' not found.` });
+    return false;
+  }
+  if (!cityScope.includes(zoneCityId)) {
+    res.status(403).json({ success: false, error: 'FORBIDDEN_CITY_ACCESS', message: 'Cross-city access forbidden.' });
+    return false;
+  }
+  return true;
+}
+
+async function enforceAreaCityScope(req: Request, res: Response, areaId: string): Promise<boolean> {
+  if (!assertUuidParam(res, areaId, 'areaId')) return false;
+  const cityScope = getAllowedCityScope(req);
+  if (!cityScope) return true;
+  const areaCityId = await geoAdminService.getDeliveryAreaCityId(areaId);
+  if (!areaCityId) {
+    res.status(404).json({
+      success: false,
+      error: 'DELIVERY_AREA_NOT_FOUND',
+      message: `Delivery area '${areaId}' not found.`,
+    });
+    return false;
+  }
+  if (!cityScope.includes(areaCityId)) {
+    res.status(403).json({ success: false, error: 'FORBIDDEN_CITY_ACCESS', message: 'Cross-city access forbidden.' });
+    return false;
+  }
+  return true;
 }
 
 function enforceGeoPayloadLimit(req: Request, res: Response, next: NextFunction): void {
@@ -164,6 +212,7 @@ geoAdminRouter.get(
   requireRole(['SUPER_ADMIN', 'OPERATIONS', 'ADMIN', 'DISPATCHER']),
   async (req: Request, res: Response): Promise<void> => {
     try {
+      if (!assertUuidParam(res, req.params.cityId, 'cityId')) return;
       const cityScope = getAllowedCityScope(req);
       if (cityScope && !cityScope.includes(req.params.cityId)) {
         res.status(403).json({
@@ -207,6 +256,7 @@ geoAdminRouter.patch(
   requireRole(['SUPER_ADMIN']),
   async (req: Request, res: Response): Promise<void> => {
     try {
+      if (!assertUuidParam(res, req.params.cityId, 'cityId')) return;
       const city = await geoAdminService.updateCity(req.params.cityId, req.body || {}, extractActor(req));
       res.status(200).json({ success: true, city });
     } catch (err: any) {
@@ -222,6 +272,7 @@ geoAdminRouter.post(
   requireRole(['SUPER_ADMIN']),
   async (req: Request, res: Response): Promise<void> => {
     try {
+      if (!assertUuidParam(res, req.params.cityId, 'cityId')) return;
       const city = await geoAdminService.transitionCityStatus(
         req.params.cityId,
         req.body || {},
@@ -242,6 +293,7 @@ geoAdminRouter.get(
   async (req: Request, res: Response): Promise<void> => {
     try {
       const requestedCityId = req.query.cityId ? String(req.query.cityId) : undefined;
+      if (requestedCityId && !assertUuidParam(res, requestedCityId, 'cityId')) return;
       const cityScope = getAllowedCityScope(req);
       if (cityScope && requestedCityId && !cityScope.includes(requestedCityId)) {
         res.status(403).json({ success: false, error: 'FORBIDDEN_CITY_ACCESS', message: 'Cross-city access forbidden.' });
@@ -266,10 +318,13 @@ geoAdminRouter.post(
   requireRole(['SUPER_ADMIN', 'OPERATIONS', 'ADMIN']),
   async (req: Request, res: Response): Promise<void> => {
     try {
+      if (req.body?.cityId !== undefined && !assertUuidParam(res, req.body.cityId, 'cityId')) return;
       const cityScope = getAllowedCityScope(req);
-      if (cityScope && req.body?.cityId && !cityScope.includes(String(req.body.cityId))) {
-        res.status(403).json({ success: false, error: 'FORBIDDEN_CITY_ACCESS', message: 'Cross-city creation forbidden.' });
-        return;
+      if (cityScope) {
+        if (!req.body?.cityId || !cityScope.includes(String(req.body.cityId))) {
+          res.status(403).json({ success: false, error: 'FORBIDDEN_CITY_ACCESS', message: 'Cross-city creation forbidden.' });
+          return;
+        }
       }
       const zone = await geoAdminService.createZone(req.body || {}, extractActor(req));
       res.status(201).json({ success: true, zone });
@@ -286,6 +341,7 @@ geoAdminRouter.patch(
   requireRole(['SUPER_ADMIN', 'OPERATIONS', 'ADMIN']),
   async (req: Request, res: Response): Promise<void> => {
     try {
+      if (!(await enforceZoneCityScope(req, res, req.params.zoneId))) return;
       const zone = await geoAdminService.updateZone(req.params.zoneId, req.body || {}, extractActor(req));
       res.status(200).json({ success: true, zone });
     } catch (err: any) {
@@ -301,6 +357,7 @@ geoAdminRouter.post(
   requireRole(['SUPER_ADMIN', 'OPERATIONS', 'ADMIN']),
   async (req: Request, res: Response): Promise<void> => {
     try {
+      if (!(await enforceZoneCityScope(req, res, req.params.zoneId))) return;
       const zone = await geoAdminService.transitionZoneStatus(
         req.params.zoneId,
         req.body || {},
@@ -322,6 +379,9 @@ geoAdminRouter.get(
     try {
       const scopedMerchantIds = isStoreScopedActor(req) ? (req.auth!.merchantIds || []) : undefined;
       const requestedCityId = req.query.cityId ? String(req.query.cityId) : undefined;
+      const requestedZoneId = req.query.zoneId ? String(req.query.zoneId) : undefined;
+      if (requestedCityId && !assertUuidParam(res, requestedCityId, 'cityId')) return;
+      if (requestedZoneId && !(await enforceZoneCityScope(req, res, requestedZoneId))) return;
       const cityScope = getAllowedCityScope(req);
       if (cityScope && requestedCityId && !cityScope.includes(requestedCityId)) {
         res.status(403).json({ success: false, error: 'FORBIDDEN_CITY_ACCESS', message: 'Cross-city access forbidden.' });
@@ -329,7 +389,7 @@ geoAdminRouter.get(
       }
       const deliveryAreas = await geoAdminService.listDeliveryAreas({
         cityId: requestedCityId,
-        zoneId: req.query.zoneId ? String(req.query.zoneId) : undefined,
+        zoneId: requestedZoneId,
         status: req.query.status ? String(req.query.status) : undefined,
         scopedMerchantIds,
       });
@@ -349,13 +409,9 @@ geoAdminRouter.get(
   requireRole(['SUPER_ADMIN', 'OPERATIONS', 'ADMIN', 'DISPATCHER', 'STORE_OWNER', 'STORE_MANAGER']),
   async (req: Request, res: Response): Promise<void> => {
     try {
+      if (!(await enforceAreaCityScope(req, res, req.params.areaId))) return;
       const scopedMerchantIds = isStoreScopedActor(req) ? (req.auth!.merchantIds || []) : undefined;
       const details = await geoAdminService.getDeliveryAreaDetails(req.params.areaId, scopedMerchantIds);
-      const cityScope = getAllowedCityScope(req);
-      if (cityScope && !cityScope.includes(details.deliveryArea.city_id)) {
-        res.status(403).json({ success: false, error: 'FORBIDDEN_CITY_ACCESS', message: 'Cross-city access forbidden.' });
-        return;
-      }
       res.status(200).json({ success: true, ...details });
     } catch (err: any) {
       handleGeoError(res, err, 'DELIVERY_AREA_FETCH_FAILED');
@@ -369,6 +425,7 @@ geoAdminRouter.get(
   requireRole(['SUPER_ADMIN', 'OPERATIONS', 'ADMIN', 'DISPATCHER', 'STORE_OWNER', 'STORE_MANAGER']),
   async (req: Request, res: Response): Promise<void> => {
     try {
+      if (!(await enforceAreaCityScope(req, res, req.params.areaId))) return;
       const scopedMerchantIds = isStoreScopedActor(req) ? (req.auth!.merchantIds || []) : undefined;
       const versions = await geoAdminService.listBoundaryVersions(req.params.areaId, scopedMerchantIds);
       res.status(200).json({ success: true, boundaryVersions: versions });
@@ -386,10 +443,14 @@ geoAdminRouter.post(
   enforceGeoPayloadLimit,
   async (req: Request, res: Response): Promise<void> => {
     try {
+      if (req.body?.cityId !== undefined && !assertUuidParam(res, req.body.cityId, 'cityId')) return;
+      if (req.body?.zoneId !== undefined && !assertUuidParam(res, req.body.zoneId, 'zoneId')) return;
       const cityScope = getAllowedCityScope(req);
-      if (cityScope && req.body?.cityId && !cityScope.includes(String(req.body.cityId))) {
-        res.status(403).json({ success: false, error: 'FORBIDDEN_CITY_ACCESS', message: 'Cross-city creation forbidden.' });
-        return;
+      if (cityScope) {
+        if (!req.body?.cityId || !cityScope.includes(String(req.body.cityId))) {
+          res.status(403).json({ success: false, error: 'FORBIDDEN_CITY_ACCESS', message: 'Cross-city creation forbidden.' });
+          return;
+        }
       }
       const created = await geoAdminService.createDeliveryArea(req.body || {}, extractActor(req));
       res.status(201).json({ success: true, ...created });
@@ -406,6 +467,7 @@ geoAdminRouter.patch(
   requireRole(['SUPER_ADMIN', 'OPERATIONS', 'ADMIN']),
   async (req: Request, res: Response): Promise<void> => {
     try {
+      if (!(await enforceAreaCityScope(req, res, req.params.areaId))) return;
       const deliveryArea = await geoAdminService.updateDeliveryArea(
         req.params.areaId,
         req.body || {},
@@ -425,6 +487,7 @@ geoAdminRouter.post(
   requireRole(['SUPER_ADMIN', 'OPERATIONS', 'ADMIN']),
   async (req: Request, res: Response): Promise<void> => {
     try {
+      if (!(await enforceAreaCityScope(req, res, req.params.areaId))) return;
       const deliveryArea = await geoAdminService.transitionDeliveryAreaStatus(
         req.params.areaId,
         req.body || {},
@@ -445,6 +508,7 @@ geoAdminRouter.post(
   enforceGeoPayloadLimit,
   async (req: Request, res: Response): Promise<void> => {
     try {
+      if (!(await enforceAreaCityScope(req, res, req.params.areaId))) return;
       const boundary = req.body?.boundary ?? req.body;
       const result = await geoAdminService.publishBoundaryVersion(
         req.params.areaId,
@@ -485,6 +549,7 @@ geoAdminRouter.get(
   requireRole(['SUPER_ADMIN', 'OPERATIONS', 'ADMIN', 'DISPATCHER', 'STORE_OWNER', 'STORE_MANAGER']),
   async (req: Request, res: Response): Promise<void> => {
     try {
+      if (!(await enforceAreaCityScope(req, res, req.params.areaId))) return;
       const scopedMerchantIds = isStoreScopedActor(req) ? (req.auth!.merchantIds || []) : undefined;
       if (scopedMerchantIds) {
         // Ensures store user is actually assigned to this area (IDOR check -> 403)
@@ -505,6 +570,9 @@ geoAdminRouter.post(
   requireRole(['SUPER_ADMIN', 'OPERATIONS', 'ADMIN']),
   async (req: Request, res: Response): Promise<void> => {
     try {
+      if (!(await enforceAreaCityScope(req, res, req.params.areaId))) return;
+      if (!assertUuidParam(res, req.body?.merchantId, 'merchantId')) return;
+      if (req.body?.storeId !== undefined && !assertUuidParam(res, req.body.storeId, 'storeId')) return;
       const assignment = await geoAdminService.assignStoreToDeliveryArea(
         {
           deliveryAreaId: req.params.areaId,
@@ -532,6 +600,8 @@ geoAdminRouter.patch(
   requireRole(['SUPER_ADMIN', 'OPERATIONS', 'ADMIN']),
   async (req: Request, res: Response): Promise<void> => {
     try {
+      if (!(await enforceAreaCityScope(req, res, req.params.areaId))) return;
+      if (!assertUuidParam(res, req.params.merchantId, 'merchantId')) return;
       const assignment = await geoAdminService.updateStoreAssignment(
         req.params.areaId,
         req.params.merchantId,
@@ -552,6 +622,8 @@ geoAdminRouter.delete(
   requireRole(['SUPER_ADMIN', 'OPERATIONS', 'ADMIN']),
   async (req: Request, res: Response): Promise<void> => {
     try {
+      if (!(await enforceAreaCityScope(req, res, req.params.areaId))) return;
+      if (!assertUuidParam(res, req.params.merchantId, 'merchantId')) return;
       const assignment = await geoAdminService.removeStoreAssignment(
         req.params.areaId,
         req.params.merchantId,
@@ -572,11 +644,26 @@ geoAdminRouter.get(
   requireRole(['SUPER_ADMIN', 'OPERATIONS', 'ADMIN']),
   async (req: Request, res: Response): Promise<void> => {
     try {
+      const requestedCityId = req.query.cityId ? String(req.query.cityId) : undefined;
+      const requestedAreaId = req.query.deliveryAreaId ? String(req.query.deliveryAreaId) : undefined;
+      if (requestedCityId && !assertUuidParam(res, requestedCityId, 'cityId')) return;
+      if (requestedAreaId && !assertUuidParam(res, requestedAreaId, 'deliveryAreaId')) return;
+
+      const cityScope = getAllowedCityScope(req);
+      if (cityScope && requestedCityId && !cityScope.includes(requestedCityId)) {
+        res.status(403).json({ success: false, error: 'FORBIDDEN_CITY_ACCESS', message: 'Cross-city access forbidden.' });
+        return;
+      }
+      if (cityScope && requestedAreaId && !(await enforceAreaCityScope(req, res, requestedAreaId))) {
+        return;
+      }
+
       const stats = await geoAdminService.getDeliveryAreaStats({
-        cityId: req.query.cityId ? String(req.query.cityId) : undefined,
-        deliveryAreaId: req.query.deliveryAreaId ? String(req.query.deliveryAreaId) : undefined,
+        cityId: requestedCityId,
+        deliveryAreaId: requestedAreaId,
       });
-      res.status(200).json({ success: true, stats });
+      const filtered = cityScope ? stats.filter((s: any) => cityScope.includes(s.cityId)) : stats;
+      res.status(200).json({ success: true, stats: filtered });
     } catch (err: any) {
       handleGeoError(res, err, 'GEO_STATS_FAILED');
     }
@@ -607,6 +694,16 @@ geoAdminRouter.post(
         items: Array.isArray(req.body?.items) ? req.body.items : undefined,
         bypassCache: true,
       });
+
+      const cityScope = getAllowedCityScope(req);
+      if (cityScope && preview.city?.id && !cityScope.includes(preview.city.id)) {
+        res.status(403).json({
+          success: false,
+          error: 'FORBIDDEN_CITY_ACCESS',
+          message: 'Preview location belongs to a city outside your allowed scope.',
+        });
+        return;
+      }
 
       res.status(200).json({ success: true, preview });
     } catch (err: any) {

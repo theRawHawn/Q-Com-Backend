@@ -4,6 +4,7 @@ import { recordAuditEvent } from '../audit/auditService.js';
 import { settlementAllocationService } from '../settlements/settlementAllocationService.js';
 import { liveLocationService } from '../realtime/liveLocationService.js';
 import { add, subtract, toDecimal, roundCurrency } from '../pricing/money.js';
+import { bumpGeoCacheIfCapacityCapped } from '../geo/geoCache.js';
 
 const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const COD_PAYMENT_METHODS = new Set(['pay on delivery', 'cod', 'cash on delivery']);
@@ -616,6 +617,17 @@ export class DeliveryCompletionService {
       // Post-commit side effects
       if (shouldClearRedisLocationRiderId) {
         await liveLocationService.clearRiderLocation(shouldClearRedisLocationRiderId).catch(() => {});
+      }
+
+      const deliveredOrdGeo = await pool
+        .query(`SELECT resolved_delivery_area_id, merchant_id FROM orders WHERE id = $1 LIMIT 1`, [completionResult.orderId])
+        .catch(() => ({ rows: [] as any[] }));
+      if (deliveredOrdGeo.rows.length > 0) {
+        await bumpGeoCacheIfCapacityCapped(
+          pool,
+          deliveredOrdGeo.rows[0].resolved_delivery_area_id,
+          deliveredOrdGeo.rows[0].merchant_id
+        );
       }
 
       if (tamperedCodAudit) {

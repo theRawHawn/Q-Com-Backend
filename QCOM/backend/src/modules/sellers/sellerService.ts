@@ -1,4 +1,5 @@
 import { getPool } from '../../database/connection.js';
+import { bumpGeoCatalogVersion } from '../geo/geoCache.js';
 
 export interface SellerGeofenceConfig {
   id: string;
@@ -73,6 +74,7 @@ export class SellerService {
         SET ${setParts.join(', ')}
         WHERE id = $1
       `, params);
+      await bumpGeoCatalogVersion();
     }
 
     const all = await this.getSellerGeofences();

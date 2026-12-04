@@ -1,5 +1,5 @@
 import pg from 'pg';
-import { transaction } from '../../database/connection.js';
+import { transaction, getPool } from '../../database/connection.js';
 import { inventoryService } from '../inventory/inventoryService.js';
 import { dispatchService } from '../dispatch/dispatchService.js';
 import { refundService, PreparedRefundIntent, RefundRecord } from '../payments/refundService.js';
@@ -7,6 +7,7 @@ import { outboxService } from '../outbox/outboxService.js';
 import { transitionPaymentIntentState, transitionPaymentAttemptState } from '../payments/paymentStateMachine.js';
 import { isCodPaymentMethod } from '../ledger/ledgerService.js';
 import { couponPromotionService } from '../pricing/couponPromotionService.js';
+import { bumpGeoCacheIfCapacityCapped } from '../geo/geoCache.js';
 
 export interface CancellationResult {
   order: any;
@@ -243,6 +244,7 @@ export class CancellationService {
     const finalReason = preparedState.finalReason!;
 
     if (!preparedState.preparedRefund) {
+      await bumpGeoCacheIfCapacityCapped(getPool(), updatedOrder.resolved_delivery_area_id, updatedOrder.merchant_id);
       return {
         order: updatedOrder,
         refund: {
@@ -287,6 +289,8 @@ export class CancellationService {
 
       return refreshedOrder;
     });
+
+    await bumpGeoCacheIfCapacityCapped(getPool(), finalOrder.resolved_delivery_area_id, finalOrder.merchant_id);
 
     return {
       order: finalOrder,
@@ -563,6 +567,8 @@ export class CancellationService {
         WHERE idempotency_key = $1
       `, [idempotencyKey, JSON.stringify(result)]);
     }
+
+    await bumpGeoCacheIfCapacityCapped(client, updatedOrder.resolved_delivery_area_id, updatedOrder.merchant_id);
 
     return result;
   }

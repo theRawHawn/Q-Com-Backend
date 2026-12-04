@@ -12,6 +12,7 @@ import {
 } from './inventoryTypes.js';
 import { outboxService } from '../outbox/outboxService.js';
 import { transitionPaymentIntentState, transitionPaymentAttemptState } from '../payments/paymentStateMachine.js';
+import { bumpGeoCacheIfCapacityCapped } from '../geo/geoCache.js';
 
 export class InventoryService {
   /**
@@ -567,7 +568,7 @@ export class InventoryService {
 
         // Verify order status
         const orderCheck = await client.query(`
-          SELECT id, status, payment_status, payment_method
+          SELECT id, status, payment_status, payment_method, resolved_delivery_area_id, merchant_id
           FROM orders
           WHERE id = $1
         `, [orderId]);
@@ -649,6 +650,8 @@ export class InventoryService {
               });
             }
           } catch {}
+
+          await bumpGeoCacheIfCapacityCapped(client, order.resolved_delivery_area_id, order.merchant_id);
         }
 
         await this.evaluateAndTriggerStockAlerts(resRow.merchant_id, resRow.product_id, client);

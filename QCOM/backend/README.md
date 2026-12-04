@@ -11,7 +11,7 @@ QCOM is an enterprise-grade backend platform powering a 10-to-20 minute quick-co
 | [PRD.md](./PRD.md) | Product requirements, business domain, and applications |
 | [DESIGN.md](./DESIGN.md) | Architectural choices, trade-offs, and domain design |
 | [ARCHITECTURE.md](./ARCHITECTURE.md) | Component inventory, topology, and scaling strategy |
-| [DATABASE.md](./DATABASE.md) | PostgreSQL 16 + PostGIS schema, migrations (001-035), and least-privilege roles |
+| [DATABASE.md](./DATABASE.md) | PostgreSQL 16 + PostGIS schema, migrations (001-036), and least-privilege roles |
 | [API.md](./API.md) | HTTP and WebSocket API contracts and error schemas |
 | [AUTH.md](./AUTH.md) | Authentication flows, session lifecycle, rotation, and IDOR protection |
 | [SECURITY.md](./SECURITY.md) | Defense-in-depth security, Zod v4 hygiene, DB privilege isolation & DPDP hardening |
@@ -20,7 +20,7 @@ QCOM is an enterprise-grade backend platform powering a 10-to-20 minute quick-co
 | [SETUP.md](./SETUP.md) | Local development setup and environment configuration |
 | [FEATURES.md](./FEATURES.md) | Feature matrix and implementation status |
 | [INTEGRATIONS.md](./INTEGRATIONS.md) | Service adapters, Redis, alert webhooks, and payment provider abstraction |
-| [TESTING.md](./TESTING.md) | Test organization (65 suites), PostGIS/backup/PITR/load drills, and PG16/Redis concurrency suites |
+| [TESTING.md](./TESTING.md) | Test organization (66 suites), PostGIS/backup/PITR/load drills, and PG16/Redis concurrency/multi-instance suites |
 | [DEBUGGING.md](./DEBUGGING.md) | Troubleshooting guides, observability probes, and incident runbooks (`runbooks/01–14`) |
 | [AGENTS.md](./AGENTS.md) | Instructions and rules for AI coding assistants |
 | [MCP.md](./MCP.md) | Model Context Protocol implementation status (Not Implemented) |
@@ -65,7 +65,7 @@ npm --prefix QCOM/backend run db:seed
 npm --prefix QCOM/backend run dev
 ```
 
-### 5. Running the Complete Automated Test Suite (65 Suites)
+### 5. Running the Complete Automated Test Suite (66 Suites)
 ```bash
 npm --prefix QCOM/backend test
 ```

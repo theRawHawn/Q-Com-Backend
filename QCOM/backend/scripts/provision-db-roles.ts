@@ -101,14 +101,35 @@ export async function provisionLeastPrivilegeRoles(
   await adminPool.query(`GRANT CONNECT ON DATABASE ${dbIdent} TO qcom_readonly`);
 }
 
+export async function ensurePostGisExtension(targetDbAdminPool: pg.Pool): Promise<boolean> {
+  const availRes = await targetDbAdminPool.query(
+    `SELECT 1 FROM pg_available_extensions WHERE name = 'postgis' LIMIT 1`
+  );
+  if (availRes.rows.length === 0) {
+    return false;
+  }
+  await targetDbAdminPool.query(`CREATE EXTENSION IF NOT EXISTS "postgis"`);
+  return true;
+}
+
+/**
+ * Prepares a fresh target database before NOSUPERUSER qcom_migrator executes migrations:
+ * installs PostGIS under superuser/admin (if available) and transfers schema public to qcom_migrator.
+ */
+export async function prepareMigratorSchemaAndExtensions(targetDbAdminPool: pg.Pool): Promise<boolean> {
+  const postgisInstalled = await ensurePostGisExtension(targetDbAdminPool).catch(() => false);
+  await targetDbAdminPool.query(`REVOKE CREATE ON SCHEMA public FROM PUBLIC`);
+  await targetDbAdminPool.query(`ALTER SCHEMA public OWNER TO qcom_migrator`);
+  await targetDbAdminPool.query(`GRANT ALL ON SCHEMA public TO qcom_migrator`);
+  return postgisInstalled;
+}
+
 /**
  * Applies post-migration schema, table, sequence, and ledger immutability grants on the target DB pool
  * using an administrative / migrator connection.
  */
 export async function applyPostMigrationRoleGrants(targetDbAdminPool: pg.Pool): Promise<void> {
-  await targetDbAdminPool.query(`REVOKE CREATE ON SCHEMA public FROM PUBLIC`);
-  await targetDbAdminPool.query(`ALTER SCHEMA public OWNER TO qcom_migrator`);
-  await targetDbAdminPool.query(`GRANT ALL ON SCHEMA public TO qcom_migrator`);
+  await prepareMigratorSchemaAndExtensions(targetDbAdminPool);
 
   // Restrict qcom_internal private schema so runtime/readonly cannot inspect internal security tables
   await targetDbAdminPool.query(`CREATE SCHEMA IF NOT EXISTS qcom_internal`);

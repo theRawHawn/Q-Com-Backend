@@ -14,6 +14,7 @@ import { env } from '../../config/env.js';
 import { geoAdminService } from '../geo/geoAdminService.js';
 import { GeoError, ServiceabilityCheckResult } from '../geo/geoTypes.js';
 import { serviceabilityService } from '../geo/serviceabilityService.js';
+import { bumpGeoCacheIfCapacityCapped } from '../geo/geoCache.js';
 
 export class OrderService {
   private static orderSequence: number = Math.floor(Math.random() * 10000);
@@ -485,6 +486,9 @@ export class OrderService {
     // Register committed orderId into Bloom Filter post-commit
     if (result && result.order && result.order.id) {
       bloomFilterService.add('orders', result.order.id);
+      if (result.order.resolvedDeliveryAreaId || result.order.merchantId) {
+        await bumpGeoCacheIfCapacityCapped(pool, result.order.resolvedDeliveryAreaId, result.order.merchantId);
+      }
     }
 
     return result;
