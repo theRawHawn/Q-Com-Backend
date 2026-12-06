@@ -4887,7 +4887,12 @@ async function runSprint16_7RealPostgresCodPilotChecks(ctx: {
   ).rows[0].id as string;
 
   await freshPool.query(
-    `UPDATE merchants SET status = 'ACTIVE', is_online = TRUE, is_paused = FALSE, pause_reason = NULL, service_radius_meters = 50000 WHERE id = $1`,
+    `UPDATE merchants
+     SET status = 'ACTIVE', is_online = TRUE, is_paused = FALSE, pause_reason = NULL,
+         latitude = 12.925, longitude = 77.705,
+         geog = ST_SetSRID(ST_MakePoint(77.705, 12.925), 4326)::geography,
+         service_radius_meters = 50000
+     WHERE id = $1`,
     [merchantId]
   );
 
