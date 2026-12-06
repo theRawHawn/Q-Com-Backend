@@ -1,8 +1,8 @@
 # QCOM Authentication, Authorization & Security Architecture (AUTH)
 
 **Compliance Standard:** High-Security Zero-Trust Architecture  
-**Verification Decision:** `VERIFIED IN SPRINT 16.5 CI (PG16 + POSTGIS 3.4 + REDIS 7.0.15)`  
-**Last Audit:** Sprint 16.5 Geographic Serviceability RBAC, City-Scope Isolation & Store Geo IDOR Hardening
+**Verification Decision:** `VERIFIED IN SPRINT 16.7 CI RUN 47609788512 (PG 16.4 + POSTGIS 3.4.3 + REDIS 7.0.15)`  
+**Last Audit:** Sprint 16.7 COD-Only Pilot RBAC, Manual COD Refund Finance Segregation & Audit Entity Truncation Hardening
 
 ---
 
@@ -66,5 +66,6 @@
 4. **RBAC Privilege Escalation Protection:** Non-`SUPER_ADMIN` actors cannot create or modify protected admin roles (`SUPER_ADMIN`, `ADMIN`, `FINANCE_ADMIN`, `OPERATIONS`, `SYSTEM`) or assign roles to themselves (`403 PRIVILEGE_ESCALATION_DENIED` + `PRIVILEGE_ESCALATION_BLOCKED` audit).
 5. **WebSocket Channel Authorization:** Private channels (`order:<orderId>`, `merchant:<merchantId>`, `rider:<riderId>`) verify subscriber ownership and `token_version` before admitting the client.
 6. **Geographic Admin Scoping & Store Area IDOR Isolation:** City mutations (`/api/v1/admin/geo/cities*`) require `SUPER_ADMIN`. Operations/Admin city scope is constrained via JWT/auth claim `allowedCityIds` (`403 FORBIDDEN_CITY_ACCESS` across cities). `STORE_OWNER`/`STORE_MANAGER` read access to `/delivery-areas` and `/stores` filters strictly to areas assigned to their `merchantIds`.
-7. **Documentation Link:** See [SECURITY.md](./SECURITY.md) for the full defense-in-depth matrix.
+7. **COD Finance Segregation & Denial Audit Reliability:** Manual COD refund disbursement (`POST /api/v1/admin/refunds/:refundId/confirm-cod-disbursement` & `/api/admin/refunds/:id/approve`) is restricted to `SUPER_ADMIN`/`FINANCE_ADMIN` with unique `utrNumber`; RBAC denial logging (`rbac.ts`) bounds `audit_logs.entity_id` to `VARCHAR(80)` so unauthorized attempts on UUID-length endpoints are reliably persisted instead of dropped.
+8. **Documentation Link:** See [SECURITY.md](./SECURITY.md) for the full defense-in-depth matrix.
 

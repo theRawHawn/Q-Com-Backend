@@ -41,9 +41,12 @@
 1. **Stale `PROCESSING` refund (crash mid-call):**
    - Wait for `financialRecoveryWorker` (`computeWorkerBackoff` up to 30m max, 5m lease window) OR verify provider status against authoritative reference before manually transitioning state.
    - Retry via the idempotent refund/return endpoint using the same `returnId`/`idempotencyKey` — existing `COMPLETED` refunds are reused cleanly without double-refunding.
-2. **Post-`PAID` settlement collision or shortfall:**
+2. **Manual COD Return Refunds (`MANUAL_COD_BANK_TRANSFER`, COA `2090`):**
+   - Return QC stages COD refunds in `PENDING` status crediting COA `2090` (`Customer Refund Payable (Manual COD Disbursement)`). Never treat them as paid or mark `COMPLETED` without executing the actual NEFT/IMPS/RTGS/UPI bank transfer.
+   - Once Treasury/Finance completes the manual transfer, confirm with unique UTR via `POST /api/v1/admin/refunds/:refundId/confirm-cod-disbursement` (`Dr 2090 / Cr 1020`, `COMPLETED`, audited as `MANUAL_COD_REFUND_DISBURSED`). Duplicate UTRs are blocked by `uq_refunds_manual_utr`.
+3. **Post-`PAID` settlement collision or shortfall:**
    - Verify whether seller payout clawback (`1040 -> 2020`) was automatically created in `general_ledger_entries`. Never delete `refunds` or `credit_notes` rows.
-3. **Never write raw `UPDATE refunds SET status = 'COMPLETED'`** without matching balanced ledger entries (`ledger_journal_batches` / `general_ledger_entries`).
+4. **Never write raw `UPDATE refunds SET status = 'COMPLETED'`** without matching balanced ledger entries (`ledger_journal_batches` / `general_ledger_entries`).
 
 ---
 

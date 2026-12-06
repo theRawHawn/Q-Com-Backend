@@ -78,3 +78,12 @@
 - **Redis Geo Cache Drift / Key Loss (`geo:catalog_version`):** Serviceability keys use `toFixed(6)` (~0.11 m resolution) and `expectedVersion` write-fencing so slow reads cannot poison bumped versions; capacity releases (cancel, OTP delivery, reservation expiry reap) trigger `bumpGeoCacheIfCapacityCapped()`. If Redis restarts and `geo:catalog_version` vanishes, `geoCache.ts` seeds a monotonic epoch value (`SET NX`) and flushes `pendingRedisBumpCount` on reconnect.
 - **`422` Serviceability Rejections (`OUTSIDE_SERVICE_AREA`, `CITY_NOT_ACTIVE`, `ZONE_INACTIVE`, `DELIVERY_AREA_INACTIVE`, `STORE_UNAVAILABLE`, `DELIVERY_CAPACITY_EXHAUSTED`, `TEMPORARILY_UNAVAILABLE`):** Verify hierarchy activation chain, operating hours, and store coverage via `POST /api/v1/admin/geo/preview` (uncached); follow `runbooks/14-geographic-serviceability-activation.md`. Note that `DELETE /api/admin/sellers/:id` soft-deactivates a merchant (`status = 'SUSPENDED'`, `is_online = false`, `is_paused = true`) while preserving historical orders/invoices/ledgers and bumping `geo:catalog_version`, producing `STORE_UNAVAILABLE` until `POST /api/admin/sellers/:id/reactivate`.
 
+---
+
+## 8. COD-Only Pilot, Manual Refund & Rider Dispatch Diagnostics (Sprint 16.7)
+
+- **`503 ONLINE_PAYMENT_DISABLED_COD_ONLY` / `503 PAYMENT_GATEWAY_NOT_CONFIGURED`:** Returned by `POST /api/orders/create` (and `/api/checkout`) **before** `idempotency_keys` insertion when `COD_ONLY_MODE=true` (non-COD method) or `PAYMENT_MODE=none` without COD selected. Supported COD aliases (`Pay on Delivery`, `Cash on Delivery`, `cash_on_delivery`, `Pay on Jobsite`, `cod`) are normalized server-side to `'Pay on Delivery'`.
+- **`400 MISSING_UTR_NUMBER` / `409 DUPLICATE_MANUAL_UTR` on Admin Refund Completion:** COD return refunds stage as `PENDING` under `provider_id = 'MANUAL_COD_BANK_TRANSFER'` on COA `2090`. Finance staff (`SUPER_ADMIN` / `FINANCE_ADMIN`) must confirm real bank disbursement with a unique `utrNumber` via `POST /api/v1/admin/refunds/:refundId/confirm-cod-disbursement` (or `/api/admin/refunds/:id/approve` with `{ utrNumber }`). Duplicate UTR values fail cleanly via `uq_refunds_manual_utr`.
+- **`409 RIDER_COD_RESTRICTED` / `409 RIDER_CASH_LIMIT_EXCEEDED` on Rider Assignment:** `POST /api/admin/orders/:orderId/assign-rider` acquires `orders -> delivery_trips -> riders FOR UPDATE` and blocks assigning restricted or over-ceiling riders to COD orders. Clear rider cash remittances/disputes (`runbooks/06-cod-reconciliation.md`) before reassigning.
+
+

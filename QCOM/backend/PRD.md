@@ -1,7 +1,7 @@
 # QCOM Platform — Product Requirements Document (PRD)
 
-**Document Version:** 1.4.0 (Sprint 16.5 Staging Verified Baseline)  
-**Status:** Approved for Staging (Managed Cloud DB/PostGIS/PITR, HA Redis, Alert Sink, PSP, Founder Launch Geography Approval & Legal/DPO/Tax Sign-Offs Pending Production)  
+**Document Version:** 1.5.0 (Sprint 16.7 COD-Only Pilot Readiness Baseline)  
+**Status:** Gate B — Approved with Conditions — Staging Only (Frontend COD/UTR & Geo UI alignment, Cloud Staging + Managed DB/PostGIS/HA Redis/Alert Sink, Founder commercial policies, and CA/Tax/Legal sign-offs pending commercial launch)  
 **Audience:** Engineering, Architecture, Product, Operations  
 
 ---
@@ -61,10 +61,10 @@ The core mandate is **zero-inventory-oversell, tamper-proof statutory tax compli
 
 1. **Geographic Serviceability & Checkout Revalidation:** Delivery feasibility resolves strictly server-side from WGS84 `(latitude, longitude)` coordinates against the active 4-tier hierarchy (`City -> Operational Zone -> Delivery Area -> Store`) using PostGIS `ST_Covers`/`ST_Distance`, operating hours, capacity caps, and deterministic store ranking (`merchant_id`). Revalidated across saved addresses, carts, pricing quotes, and `orders/create` (`delivery_areas FOR UPDATE`); zero real commercial zones are pre-activated without founder approval.
 2. **Checkout & Quoting:** Calculate distance-based delivery fees, handling fees, coupon/promotion splits, and GST/Cess (`tax_inclusive`/`tax_exclusive`; CGST + SGST intra-state vs. IGST inter-state via `indian_states`) with `bignumber.js` rounding and single-use quote (`409 PRICE_CHANGED`/`QUOTE_EXPIRED`/`SERVICEABILITY_CHANGED_REQUOTE_REQUIRED`) validation.
-2. **Order Placement & Stock Commitment:** Row-level locking (`SELECT ... FOR UPDATE`) serializes inventory stock, user `first_order_only` constraints, and coupon/promotion redemption slots without overselling or over-redemption.
-3. **Dispatch & Assignment:** Proximity-based delivery trip broadcasting. Concurrency-safe atomic updates ensure a single rider claims the trip without race conditions.
-4. **Fulfillment Handshake & COD Custody:** Dual-confirmation customer delivery OTP handshake with server-derived COD collection tracking and 3-stage separation-of-duties cash remittance (`SUBMITTED -> RECEIVED -> VERIFIED`).
-5. **Settlement, Returns & Credit Notes:** Post-delivery posting into immutable double-entry ledgers (`LEDGER_IMMUTABLE`, including COA `5040` subsidy grant and return reversal), statutory withholding (Sec 194-O / 393 & Sec 52 GST-TCS), sequential prorated partial/full returns with crash-safe QC recovery, and GST Credit Notes (`irn: null` unless IRP enabled).
+2. **Order Placement & Stock Commitment:** Row-level locking (`SELECT ... FOR UPDATE`) serializes inventory stock, user `first_order_only` constraints, and coupon/promotion redemption slots without overselling or over-redemption. Server-side `PAYMENT_MODE=none` and `COD_ONLY_MODE` guards fail closed (`503`) before stock/coupon/idempotency allocation when online payments are disabled, while normalizing supported COD labels (`Pay on Delivery`, `Cash on Delivery`, `cash_on_delivery`, `Pay on Jobsite`, `cod`) authoritatively.
+3. **Dispatch & Assignment:** Proximity-based delivery trip broadcasting and atomic admin assignment (`orders -> delivery_trips -> riders FOR UPDATE` with COD restriction & floating-cash checks) ensure a single rider claims or receives a trip without race conditions.
+4. **Fulfillment Handshake & COD Custody:** Dual-confirmation customer 6-digit delivery OTP handshake with server-derived COD collection tracking (`1:1 cod_collections`) and 3-stage separation-of-duties cash remittance (`SUBMITTED -> RECEIVED -> VERIFIED`).
+5. **Settlement, Returns & Credit Notes:** Post-delivery posting into immutable double-entry ledgers (`LEDGER_IMMUTABLE`, including COA `5040` subsidy grant and return reversal), statutory withholding (Sec 194-O / 393 & Sec 52 GST-TCS), sequential prorated partial/full returns with crash-safe QC recovery, manual COD bank-transfer refund staging (`PENDING` on COA `2090` -> `COMPLETED` only on `confirm-cod-disbursement` with unique UTR), and GST Credit Notes (`irn: null` unless IRP enabled).
 
 ---
 
@@ -72,5 +72,5 @@ The core mandate is **zero-inventory-oversell, tamper-proof statutory tax compli
 
 - **Zero-Oversell & Single-Use Slot Invariants:** Stock deductions, coupon/promotion slots, and checkout quotes are strictly serialized in PostgreSQL 16 transactions.
 - **Statutory Financial Integrity:** Every transaction adheres to double-entry bookkeeping (Debits == Credits), append-only immutable ledgers, and read-only Checks 1–14J reconciliation.
-- **Gateway-Neutral & Fail-Closed Tax Compliance:** No payment gateway is hardcoded by design; products/services missing verified HSN/SAC or active `statutory_tax_rules` fail closed (`422`) with zero guessed tax rates or fabricated IRNs.
+- **Gateway-Neutral & Fail-Closed Tax Compliance:** No payment gateway is hardcoded by design (`PAYMENT_MODE=none` unchanged in production; COD return refunds require manual bank disbursement confirmation rather than fabricating gateway/payout completions); products/services missing verified HSN/SAC or active `statutory_tax_rules` fail closed (`422`) with zero guessed tax rates or fabricated IRNs.
 - **Data Protection & Privacy:** No plaintext tokens, OTPs, or credentials in browser `localStorage`, URLs, or application logs.

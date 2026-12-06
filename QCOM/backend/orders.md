@@ -1,102 +1,75 @@
 # QCOM Order Lifecycle & State Machine Specification
 
-**Document Version:** 3.0.0 (Phase 0.5 Final Correction Pass — September 2026)  
-**Lifecycle Model:** Deterministic Finite State Automaton (FSA)  
+**Document Version:** 3.1.0 (Sprint 16.7 COD-Only Pilot Readiness Audit — December 2026)  
+**Lifecycle Model:** Deterministic Finite State Automaton (FSA) backed by PostgreSQL Row Locks  
 **SLA Target:** 15 to 30 Minutes End-to-End Delivery  
 
 ---
 
-## 1. Canonical State Transition Diagram
+## 1. Canonical Order Statuses & Transitions (`orders.status CHECK`, Migration `031`)
 
-```
-       [Customer Checkouts]
-                │
+Allowed PostgreSQL `orders.status` values:
+`'placed' | 'accepted' | 'picking' | 'packed' | 'out_for_delivery' | 'arriving' | 'delivered' | 'cancelled' | 'return_requested' | 'return_approved' | 'return_rejected' | 'return_picked_up' | 'partially_returned' | 'returned'`
+
+```text
+       [Customer Checkouts (COD / Online)]
+                │ (COD aliases normalized -> 'Pay on Delivery';
+                │  COD_ONLY_MODE=true / PAYMENT_MODE=none blocks online -> 503 before writes)
                 ▼
-           ┌──────────┐   (Seller Rejects / Timeout / User Cancel)
+           ┌──────────┐   (Customer / Seller / Admin Cancel)
            │  placed  ├─────────────────────────────────────────────┐
            └────┬─────┘                                             │
-                │ (Seller Accepts Order)                            │
+                │ (Seller Pack / Dispatch Offer Accept / Admin Assign)│
                 ▼                                                   │
-           ┌──────────┐                                             │
-           │ picking  │                                             │
-           └────┬─────┘                                             │
+     ┌────────────────────┐                                         │
+     │ accepted / picking │─────────────────────────────────────────┤
+     └──────────┬─────────┘                                         │
                 │ (Staff Packs & Seals Bag -> PK-XXXX Generated)    │
                 ▼                                                   │
            ┌──────────┐                                             │
-           │  packed  │                                             │
+           │  packed  ├─────────────────────────────────────────────┤
            └────┬─────┘                                             │
-                │ (Rider Scans Handover Token PK-XXXX & Departs)    ▼
+                │ (Rider Confirms Pickup -> Delivery Trip PICKED_UP) ▼
                 ▼                                            ┌───────────┐
-      ┌──────────────────┐                                   │ cancelled │
-      │ out_for_delivery │                                   └───────────┘
-      └─────────┬────────┘                                          ▲
-                │ (Rider within 500m Geofence)                      │
-                ▼                                                   │
-           ┌──────────┐                                             │
-           │ arriving │                                             │
-           └────┬─────┘                                             │
-                │ (Customer 4-Digit OTP Verified / Contactless Proof)│
-                ▼                                                   │
-          ┌───────────┐                                             │
-          │ delivered │                                             │
-          └───────────┘                                             │
-                ▲                                                   │
-                │ (Customer Unreachable: Return to Hub Protocol)    │
-                └───────────────────────────────────────────────────┘
+      ┌──────────────────┐  (-> optional arriving)           │ cancelled │
+      │ out_for_delivery │────────────────────────┐          └───────────┘
+      └─────────┬────────┘                        │
+                │ (Rider Enters Customer 6-Digit  │
+                │  Numeric OTP -> verify-otp)     │
+                ▼                                 ▼
+          ┌───────────┐
+          │ delivered │  (Terminal for forward delivery; creates 1:1 cod_collections on COD)
+          └─────┬─────┘
+                │ (Post-Delivery Return Workflow: returnService.ts)
+                ▼
+     return_requested -> return_approved / return_rejected -> return_picked_up -> partially_returned / returned
 ```
 
 ---
 
 ## 2. Order Creation & Authoritative Concurrency Invariants
 
-1. **Direct PostgreSQL Inventory Decrement (CAS)**:
-   - Order creation executes inside a serializable PostgreSQL transaction:
-     ```sql
-     UPDATE store_inventory
-     SET stock_count = stock_count - $qty,
-         reserved_count = reserved_count + $qty,
-         version = version + 1
-     WHERE product_id = $productId AND merchant_id = $merchantId AND stock_count >= $qty;
-     ```
-   - If any line item returns 0 updated rows, the transaction immediately rolls back and returns `409 Conflict: OUT_OF_STOCK`.
-2. **Database Failure Handling (Zero Uncommitted Orders in Redis)**:
-   - If PostgreSQL connection fails, the order is **NEVER queued into Redis/BullMQ**.
-   - The API immediately responds with `503 Service Unavailable` with `Retry-After: 3`. The client retries using its client-generated `Idempotency-Key`.
-3. **Tip Separation**:
-   - Order stores:
-     - `tip_amount`: Full amount tipped by customer
-     - `platform_tip_commission`: ₹0.00
-     - `rider_tip_payable`: Equal to `tip_amount`
-     - Tax engine dynamically determines withholding per governing rules.
-4. **Dynamic Withholding Snapshot**:
-   - Order record stores:
-     - `withholding_amount`: Computed tax deduction
-     - `withholding_rule_id`: Foreign key to `statutory_withholding_rules`
-     - `withholding_law`: `INCOME_TAX_ACT_2025` (or `1961` for pre-April 2026)
-     - `withholding_provision`: `SECTION_393`
-     - `withholding_table_item`: `TABLE_8_V`
-     - `tax_year`: `2026-27`
-     - `gst_tcs_amount` & `gst_tcs_rule_id`
+1. **Geographic Lock DAG & Under-Lock Revalidation (`orderService.ts` + `serviceabilityService.ts`)**:
+   - Acquires `cities FOR SHARE -> operational_zones FOR SHARE -> delivery_areas FOR UPDATE -> store_delivery_area_assignments FOR SHARE -> merchants FOR SHARE` before inventory or coupon commits.
+   - Rejects inactive/out-of-hours/at-capacity areas (`422`), stale boundary/store quotes (`409 SERVICEABILITY_CHANGED_REQUOTE_REQUIRED`), and non-COD checkout under `COD_ONLY_MODE=true` or `PAYMENT_MODE=none` (`503`) prior to mutating `idempotency_keys`, inventory, or coupons.
+2. **Row-Locked PostgreSQL Inventory Decrement (CAS)**:
+   - Duplicate line items are merged by `productId` before locking `store_inventory FOR UPDATE`.
+   - COD checkout deducts available stock immediately; expired online `RESERVED` rows are released safely by `reapExpiredReservations()` (never deducting physical stock for already-cancelled COD orders).
+3. **Database Failure Handling (Zero Uncommitted Orders in Redis)**:
+   - If PostgreSQL fails, checkout never queues uncommitted orders in Redis/BullMQ and returns `503`. Safe client retries reuse the PostgreSQL `idempotency_keys` record with SHA-256 canonical payload fingerprint checking.
+4. **Tip & Dynamic Withholding Snapshot**:
+   - Order stores `tip_amount`, `platform_tip_commission` (`₹0.00`), `rider_tip_payable`, `withholding_amount`, `withholding_rule_id`, `withholding_law`, `withholding_provision`, `withholding_table_item`, `tax_year`, `gst_tcs_amount`, and `gst_tcs_rule_id`.
 
 ---
 
-## 3. Operational Protocols & Exception Handling
+## 3. Delivery Handshake, Cancellation & Returns (`deliveryCompletionService.ts` / `returnService.ts`)
 
-### 3.1 Store Packing Delay & Rider Wait-Time Compensation
-- Prep SLA: **8 minutes**.
-- If store preparation exceeds 5 minutes from order acceptance:
-  - Seller App triggers high-frequency audio alerts.
-  - Live wait-time meter starts compensating the arriving rider at **₹1.20 per minute**.
-  - Delay pay is debited from merchant ledger and credited to rider wallet.
+1. **Delivery Verification (`POST /api/tasks/:id/verify-otp`)**:
+   - Generates a uniform **6-digit numeric OTP** (`crypto.randomInt(100000, 1000000)`) stored in `orders.delivery_otp` (`VARCHAR(6)`).
+   - Validated atomically with constant-time comparison (`constantTimeCompare`) under row lock (`FOR UPDATE`), blocking duplicate completions with `409` and posting `1:1` `cod_collections` + ledger/settlement entries on COD delivery.
+2. **Cancellation Restitution (`cancellationService.ts`)**:
+   - Restores inventory once (`cancellation_restored` / idempotency guard), releases delivery area capacity (`bumpGeoCacheIfCapacityCapped`), releases coupon/promo slots (`RELEASED`), and initiates refund intents only for captured online orders (never on unpaid COD cancellations).
+3. **Returns & COD Refund Staging (`returnService.ts`)**:
+   - Customer return workflow routes through `/api/orders/:orderId/returns`, `/api/returns/:returnId/review`, `receive`, and `qc-inspect`.
+   - Passed QC issues proportional GST credit notes (`uq_credit_notes_return_type`), reverses platform subsidy (`5040`), and for COD orders creates a `PENDING` refund (`MANUAL_COD_BANK_TRANSFER`) staged in COA `2090` until Finance Admin records manual bank transfer UTR via `POST /api/v1/admin/refunds/:refundId/confirm-cod-disbursement`.
 
-### 3.2 Customer Unreachable Protocol
-1. Rider arrives at jobsite and initiates "Customer Unreachable" flow.
-2. Mandatory **5-minute countdown** starts; 2 automated masked IVR calls are triggered.
-3. If customer does not respond before timer expires:
-   - Dispatch routes rider back to the merchant store to return sealed parcel.
-   - Rider receives **100% trip fare + ₹25.00 return trip compensation**.
-   - Merchant staff inspects tamper-evident seal and restocks items via `/api/seller/returns/:id/restock`.
-
-### 3.3 Delivery Verification
-- **Standard**: Customer enters 4-digit PIN OTP on rider's device.
-- **Contactless**: High-resolution photo uploaded with EXIF timestamp and GPS watermark, verified within 50m of destination.

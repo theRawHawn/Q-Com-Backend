@@ -64,6 +64,9 @@ export async function claimBatchAtomically(batchId: string, riderId: string) {
 }
 ```
 
+### 2.2 Atomic Admin Rider Assignment (`POST /api/admin/orders/:orderId/assign-rider`, Sprint 16.7)
+Administrative manual assignment runs inside a single PostgreSQL transaction locking rows top-down (`orders FOR UPDATE -> delivery_trips FOR UPDATE -> riders FOR UPDATE`) so concurrent dispatch mutations or ceiling updates cannot double-assign or assign a restricted rider to a COD order (`409 RIDER_COD_RESTRICTED` / `409 RIDER_CASH_LIMIT_EXCEEDED`). Order handover uses a 6-digit uniform OTP (`crypto.randomInt(100000, 1000000)`) verified in constant time with replay protection (`409`).
+
 ---
 
 ## 3. Delivery Economics & Authoritative Distance Calculation

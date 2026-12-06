@@ -12,6 +12,7 @@
   `Closing Liability = Opening Liability + COD Collections - Verified Remittances +/- Authorized Adjustments`
   (Hub `RECEIVED` status NEVER reduces rider financial liability; only `VERIFIED` clearance posts GL `1050`/`2080` reductions.)
 - **Separation of Duties (`Migration 030`):** A rider who submitted a remittance cannot receive or verify their own remittance (`chk_cod_remit_receiver_not_submitter`, `chk_cod_remit_verifier_not_submitter`, `chk_cod_remit_verifier_not_receiver` + service-level RBAC).
+- **Unified COD Payment Method Detection & Manual COD Refund Payable (`Migration 037`):** Reconciliation SQL checks (`13–13F`) match all recognized COD aliases (`Pay on Delivery`, `cod`, `cash`, `cash on delivery`, `cash_on_delivery`, `pay on jobsite`, `pay on address`). Pending manual COD return refunds remain in COA `2090` (`Customer Refund Payable`) until confirmed with unique UTR via `POST /api/v1/admin/refunds/:refundId/confirm-cod-disbursement` (`Dr 2090 / Cr 1020`).
 - **Check Coverage (`Checks 1–14J`):** Covers payments, COD collection/journal/remittance/shortage/excess (`13–13F`), pricing/GST/coupons (`14A–14D`), and invoice/CN/refund/COA `5040`/GL balance (`14E–14J`).
 - **Read-Only Reporting:** `listDiscrepancies()` uses `getReportingPool()` (`qcom_readonly`) so reporting reads never mutate ledger or inventory state.
 

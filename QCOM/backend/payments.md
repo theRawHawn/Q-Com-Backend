@@ -87,12 +87,15 @@ Financial API endpoints (`POST /api/v1/payments/create-order`, `verify`, `attemp
 
 ---
 
-## 6. Three-Phase Refund & Multi-Partial Refund Integrity (`refundService.ts`)
+## 6. Three-Phase Refund, Manual COD Payout Staging (COA 2090) & Multi-Partial Refund Integrity (`refundService.ts`)
 
-1. **Refund Eligibility**: Rejects unpaid/non-captured online orders (`PENDING`, `FAILED`, `EXPIRED`, `CANCELLED` -> `ORDER_NOT_REFUNDABLE`). Requires capture proof (`payment_receipts` / captured intent) in production.
-2. **Ceiling Enforcement**: Sums all active/completed/processing/unknown/review refunds under `FOR UPDATE` on `orders`; rejects any request exceeding remaining captured balance (`REFUND_CEILING_EXCEEDED`).
-3. **Cumulative Status Sync**: Across multiple partial refunds, sets `orders.payment_status` and `payment_intents.status` to `PARTIALLY_REFUNDED` until cumulative completed refunds reach the captured ceiling, then transitions cleanly to terminal `REFUNDED`.
-4. **Lock-Free Provider Boundary**: External adapter calls run strictly between short Phase 1 (`prepareRefundIntent`) and Phase 3 (`executePreparedRefund` reconciliation) transactions.
+1. **Refund Eligibility**: Rejects unpaid/non-captured online orders (`PENDING`, `FAILED`, `EXPIRED`, `CANCELLED` -> `ORDER_NOT_REFUNDABLE`). Requires capture proof (`payment_receipts` / captured intent) in production. Unpaid/cancelled COD orders never execute external bank refunds.
+2. **Honest Manual COD Return Refund Staging (`MANUAL_COD_BANK_TRANSFER`, COA `2090`)**: Collected COD orders requiring post-delivery return refunds are **never** fabricated as instant `COMPLETED` payouts (`cod_bank_rfnd_*` removed in Sprint 16.7). `qcInspectAndResolve()` creates the `refunds` row in `PENDING` (`provider_id = 'MANUAL_COD_BANK_TRANSFER'`) and stages the refund liability in COA **`2090` (`Customer Refund Payable (Manual COD Disbursement)`)** with **zero** premature credit to COA `1020` (`Cash / Bank Escrow`).
+3. **Finance UTR Disbursement Confirmation (`POST /api/v1/admin/refunds/:refundId/confirm-cod-disbursement`)**: Requires `SUPER_ADMIN` or `FINANCE_ADMIN` plus a non-empty `utrNumber` and channel (`NEFT`/`IMPS`/`RTGS`/`UPI`/`CASH_HANDOVER`). Acquires row locks in canonical order (`refunds FOR UPDATE -> orders FOR UPDATE`), enforces unique UTR across `refunds` (`uq_refunds_manual_utr`), clears COA `2090` (`Dr 2090 / Cr 1020`, or expenses `5030` if unstaged), transitions the refund to `COMPLETED`, and persists `MANUAL_COD_REFUND_DISBURSED` in `audit_logs`.
+4. **Unified COD Alias Handling (`isCodPaymentMethod`)**: Payment guards, cancellations, delivery completion, reconciliation SQL checks, and order creation recognize `'Pay on Delivery'`, `'cod'`, `'cash'`, `'cash on delivery'`, `'cash_on_delivery'`, `'pay on jobsite'`, and `'pay on address'` identically (normalized to `'Pay on Delivery'` at `orders` insert).
+5. **Ceiling Enforcement**: Sums all active/completed/processing/unknown/review refunds under `FOR UPDATE` on `orders`; rejects any request exceeding remaining captured balance (`REFUND_CEILING_EXCEEDED`).
+6. **Cumulative Status Sync**: Across multiple partial refunds, sets `orders.payment_status` and `payment_intents.status` to `PARTIALLY_REFUNDED` until cumulative completed refunds reach the captured ceiling, then transitions cleanly to terminal `REFUNDED`.
+7. **Lock-Free Provider Boundary**: External adapter calls run strictly between short Phase 1 (`prepareRefundIntent`) and Phase 3 (`executePreparedRefund` reconciliation) transactions.
 
 ---
 

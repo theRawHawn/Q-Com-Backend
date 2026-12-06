@@ -40,7 +40,7 @@
 | `/checkout/pricing-config` / `/pricing/pricing-config` | POST | Bearer (`SUPER_ADMIN`, `FINANCE_ADMIN`, `OPERATIONS`) | Updates platform pricing rules |
 | `/checkout/sellers-geofence/:sellerId` | POST | Bearer (`requireMerchantOwnership`) | Updates store availability & geofence radius |
 | `/orders/delivery-economics/config` | POST | Bearer (`SUPER_ADMIN`, `FINANCE_ADMIN`, `OPERATIONS`) | Updates delivery economics configuration |
-| `/orders/create` | POST | Bearer (`checkoutRateLimiter`) | Places order with top-down lock DAG (`cities FOR SHARE -> operational_zones FOR SHARE -> delivery_areas FOR UPDATE -> sdaa FOR SHARE -> merchants FOR SHARE`) + under-lock operating-hours/capacity/store revalidation (`409 SERVICEABILITY_CHANGED_REQUOTE_REQUIRED` on boundary/area/store drift; `422` non-serviceable with zero inventory/coupon/payment mutation), single-use quote (`403`/`409 QUOTE_ALREADY_USED`/`PRICE_CHANGED`/`QUOTE_EXPIRED`), canonical payload fingerprint, and atomic `users FOR NO KEY UPDATE` + coupon locks |
+| `/orders/create` | POST | Bearer (`checkoutRateLimiter`) | Places order with top-down lock DAG (`cities FOR SHARE -> operational_zones FOR SHARE -> delivery_areas FOR UPDATE -> sdaa FOR SHARE -> merchants FOR SHARE`), COD-only/fail-closed payment gate (`503 ONLINE_PAYMENT_DISABLED_COD_ONLY` / `503 PAYMENT_GATEWAY_NOT_CONFIGURED` prior to idempotency/stock/coupon writes), canonical COD alias normalization (`cash_on_delivery`/`Pay on Jobsite`/`Pay on Address`/`cod`/`cash` -> `'Pay on Delivery'`), under-lock operating-hours/capacity/store revalidation (`409 SERVICEABILITY_CHANGED_REQUOTE_REQUIRED`; `422` non-serviceable), single-use quote (`403`/`409 QUOTE_ALREADY_USED`/`PRICE_CHANGED`/`QUOTE_EXPIRED`), canonical payload fingerprint, and atomic `users FOR NO KEY UPDATE` + coupon locks |
 | `/orders` | GET | Bearer | Retrieves authenticated customer's order history |
 | `/orders/:orderId` | GET | Bearer (`requireOrderOwnership`) | Retrieves single order details (customer, merchant staff, assigned rider, or admin only) |
 | `/orders/:orderId/cancel` | POST | Bearer (`requireOrderOwnership`) | Cancels unassigned/unpacked order with stock restitution and coupon/promo reservation release |
@@ -88,7 +88,7 @@
 | `/tasks/:id/accept` | POST | Bearer (`RIDER`) | Atomically claims a broadcast trip leg |
 | `/tasks/:id/arrived-pickup`| POST | Bearer (`RIDER` assigned / Dispatch Admin) | Records arrival at merchant warehouse (trip ownership enforced) |
 | `/tasks/:id/pickup-confirm`| POST | Bearer (`RIDER` assigned / Dispatch Admin) | Confirms handover from merchant (trip ownership enforced) |
-| `/tasks/:id/verify-otp` | POST | Bearer (`RIDER` assigned / Dispatch Admin) | Constant-time delivery OTP completion & `409` replay protection |
+| `/tasks/:id/verify-otp` | POST | Bearer (`RIDER` assigned / Dispatch Admin) | Constant-time 6-digit delivery OTP completion & `409` replay protection |
 | `/dispatch/orders/:orderId` | GET | Bearer (`requireOrderOwnership`) | Inspects dispatch offers for an order |
 | `/dispatch/assignments/:assignmentId` | GET | Bearer (Customer / Merchant / Rider / Admin) | Reads dispatch assignment details |
 | `/routing/reroute` / `entrance-correction` / `telemetry` | POST | Bearer (`RIDER`, Store, Dispatch Admin) | Real-time route adjustments & rider-bound telemetry |
@@ -104,12 +104,15 @@ All `/api/admin/*` endpoints require valid JWT `Authorization: Bearer <token>`; 
 | `/admin/me` | GET | Any Admin role | Returns JWT-verified admin identity and permissions |
 | `/admin/cities` | GET | Any Admin role | Operational hub configurations |
 | `/admin/orders` | GET | Ops / Admin / Finance Admin | Real-time global order monitor |
+| `/admin/orders/:orderId/assign-rider` | POST | Ops / Admin / Dispatch (`adminSensitiveRateLimiter`) | Transactional rider assignment (`orders FOR UPDATE` -> `delivery_trips` -> `riders FOR UPDATE`) enforcing `cod_restricted` / floating cash ceiling & dispatchable status |
 | `/admin/riders` | GET | Ops / Admin / Finance Admin | Fleet monitor and cash collection balances |
 | `/admin/sellers` | GET | Ops / Admin | Seller KYC and GSTIN compliance |
 | `/admin/sellers/:id` | DELETE | `SELLER_OPS_ROLES` | Soft-deactivates seller within schema lifecycle (`status='SUSPENDED'`, `is_online=FALSE`, `is_paused=TRUE`, `400 INVALID_ID` / `404 SELLER_NOT_FOUND`), preserving historical orders/invoices/ledgers, recording `SELLER_DEACTIVATED` audit, and bumping `geo:catalog_version` |
 | `/admin/sellers/:id/approve`, `suspend`, `reactivate` | POST | `SELLER_OPS_ROLES` | Transactional merchant lifecycle transitions (`400 INVALID_ID` / `404`), audit-logged with `oldState`/`newState` and geo cache bump |
 | `/admin/settlements` | GET | Admin / Finance / Ops | Payout reconciliations and statutory withholding |
 | `/admin/refunds` | GET | Admin / Finance / Ops | Customer refund status queue (`refunds` ledger) |
+| `/v1/admin/refunds/:refundId/confirm-cod-disbursement` | POST | `SUPER_ADMIN`, `FINANCE_ADMIN` (`adminSensitiveRateLimiter`) | Records manual NEFT/IMPS/RTGS/UPI bank transfer UTR for a `PENDING` COD return refund (`MANUAL_COD_BANK_TRANSFER`), prevents duplicate UTR (`uq_refunds_manual_utr`), clears COA `2090 -> Cr 1020`, transitions refund to `COMPLETED`, and writes `MANUAL_COD_REFUND_DISBURSED` audit log |
+| `/admin/refunds/:id/{approve,reject,hold,retry}` | POST | `SUPER_ADMIN`, `FINANCE_ADMIN` (`adminSensitiveRateLimiter`) | Transactional refund actions; COD refunds require `utrNumber` (`400 MISSING_UTR_NUMBER`) and delegate to `confirmManualCodRefundDisbursement` (legacy online/manual stubs no longer forge `200 OK` without DB updates) |
 | `/admin/customers` & `PATCH /status` & `POST /reset-session` | GET/PATCH/POST | Ops / Admin (`adminSensitiveRateLimiter` on mutations) | Lists customers, suspends accounts (`is_suspended` + HTTP/Refresh/WS revocation), or revokes active sessions |
 | `/admin/employees/list`, `/create`, `/:id/assign-roles` | GET/POST | List: Ops/Admin; Create/Assign: `SUPER_ADMIN` only | Manages internal employee RBAC roles (self-mutation blocked) |
 | `/admin/audit-logs` | GET | Admin / Finance / Ops | Redacted immutable security and transaction audit trail |
@@ -128,7 +131,7 @@ All `/api/admin/*` endpoints require valid JWT `Authorization: Bearer <token>`; 
 | `/v1/admin/geo/delivery-areas/:areaId/stores` & `/:merchantId` | GET / POST / PATCH / DELETE | Reads include assigned `STORE_OWNER`/`STORE_MANAGER`; Writes: `SUPER_ADMIN`, `OPERATIONS`, `ADMIN` (`allowedCityIds` + `400 INVALID_ID` enforced) | Assigns, updates priority/SLA/capacity overrides, pauses, or unlinks stores for a delivery area |
 | `/v1/admin/geo/stats` & `/v1/admin/geo/preview` | GET / POST | `SUPER_ADMIN`, `OPERATIONS`, `ADMIN` (`allowedCityIds` scoped -> `403 FORBIDDEN_CITY_ACCESS` on cross-city coordinates/areas) | Delivery area operational metrics and uncached admin coordinate preview (`/v1/geo/*` alias supported) |
 
-> **Checkout Rollout Flag (`COD_ONLY_MODE=true`):** When enabled on `POST /api/orders/create` / `POST /api/v1/orders/create`, omitted `paymentMethod` defaults to `'Pay on Delivery'` and online payment methods fail closed with `503 ONLINE_PAYMENT_DISABLED_COD_ONLY` prior to inventory/coupon allocation.
+> **Checkout Rollout Flags (`COD_ONLY_MODE` & `PAYMENT_MODE=none`):** When `COD_ONLY_MODE=true`, omitted `paymentMethod` defaults to `'Pay on Delivery'` and any non-COD rail fails closed with `503 ONLINE_PAYMENT_DISABLED_COD_ONLY` before `idempotency_keys`, inventory, or coupon mutations; when `PAYMENT_MODE=none` (`COD_ONLY_MODE=false`), non-COD rails fail closed with `503 PAYMENT_GATEWAY_NOT_CONFIGURED`. `/ready` and `/health/ready` expose `payments.codOnlyMode` boolean for client gating.
 
 ---
 

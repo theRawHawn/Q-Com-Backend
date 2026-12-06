@@ -2,7 +2,7 @@
 
 **Engine Requirement:** PostgreSQL 16+ with PostGIS (`postgis` extension >= 3.4, `postgis/postgis:16-3.4-alpine` for Dev/CI)  
 **Migration Tool:** Custom Idempotent Advisory-Locked Migrator (`scripts/migrate.ts`)  
-**Migrations Applied:** 001 through 036 (Forward-Only, Advisory-Locked)  
+**Migrations Applied:** 001 through 037 (Forward-Only, Advisory-Locked)  
 **Least-Privilege Role Architecture:** `qcom_migrator` (DDL owner), `qcom_app_runtime` (DML runtime), `qcom_readonly` (Read-only reporting)  
 
 ---
@@ -47,6 +47,7 @@
 | **034** | `034_sprint16_3_readiness_alerts_and_privileges.sql` | Durable `operational_alert_events` (`dedupe_key`, cooldown suppression & delivery status), `DELETE`/`TRUNCATE` revocations for `qcom_app_runtime` on `orders`, `invoices`, `credit_notes`, `audit_logs`, `payment_intents`, `refunds`, `cod_collections`, `cod_remittances`, and `operational_alert_events`, `schema_migrations` revocation from `qcom_app_runtime`, `webhook_events` revocation & `users` non-credential column restriction on `qcom_readonly` |
 | **035** | `035_sprint16_5_geographic_serviceability.sql` | Normalized 4-tier geo hierarchy (`cities`, `operational_zones`, `delivery_areas`, `geographic_boundary_versions`, `store_delivery_area_assignments`, `geographic_audit_events`); `saved_addresses`, `carts`, `pricing_calculation_snapshots`, and `orders` geo snapshot bindings (`resolved_city_id`, `resolved_zone_id`, `resolved_delivery_area_id`, `resolved_boundary_version_id`, `serviceability_snapshot`); PostGIS `geom geometry(MultiPolygon, 4326)`, `geog geography(MultiPolygon, 4326)`, `centroid_geog geography(Point, 4326)`, `merchants.geog geography(Point, 4326)`, GiST indexes (`idx_geo_boundary_versions_geom_gist`, `idx_geo_boundary_versions_geog_gist`, `idx_merchants_geog_gist`), `chk_geo_boundary_geom_valid`, `GEO_HISTORY_IMMUTABLE` triggers, and `qcom_app_runtime`/`qcom_readonly` grants (zero real cities/polygons seeded) |
 | **036** | `036_sprint16_6_geo_integrity_and_indexes.sql` | Adds `idx_delivery_areas_active_boundary` on `delivery_areas(active_boundary_version_id)` so unforced PG16 query planning joins `idx_geo_boundary_versions_geom_gist` without `enable_seqscan = off` (verified on real `PostgreSQL 16.4` + `PostGIS 3.4.3` at `239` / `1,000` / `10,000` polygons in CI Run `47388950173`), plus `idx_sdaa_delivery_area_active` covering store assignment lookups and `FOR SHARE` locking; fresh `001–036` and `035 -> 036` upgrade verified under `NOSUPERUSER qcom_migrator` |
+| **037** | `037_sprint16_7_cod_pilot_safety.sql` | Guarded seed of COA `2090` (`Customer Refund Payable (Manual COD Disbursement)`, `LIABILITY`, `CREDIT`) for manual COD refund liability staging; adds `manual_utr_number VARCHAR(80)`, `manual_disbursement_channel VARCHAR(30)`, `disbursed_by UUID REFERENCES users(id)`, `disbursement_notes TEXT` to `refunds`; adds partial unique index `uq_refunds_manual_utr` on `refunds(manual_utr_number) WHERE manual_utr_number IS NOT NULL` |
 
 ---
 

@@ -24,7 +24,8 @@
 - **Implementation Detail:**
   - `PaymentProvider` interface (`src/modules/payments/provider/PaymentProvider.ts`) defines payment creation, capture, verification, refund, and webhook signature validation contracts.
   - `MockPaymentProvider` (`src/modules/payments/provider/MockPaymentProvider.ts`) executes local deterministic simulations for all test and sandbox environments.
-  - In production (`NODE_ENV=production`), `validateProductionSecurity()` explicitly forbids `PAYMENT_MODE=mock` (`none` pre-PSP mode fails closed cleanly until a PSP is selected and onboarded; setting `COD_ONLY_MODE=true` further defaults omitted `paymentMethod` to `'Pay on Delivery'` and blocks non-COD checkout prior to stock/coupon allocation).
+  - In production (`NODE_ENV=production`), `validateProductionSecurity()` explicitly forbids `PAYMENT_MODE=mock` (`none` pre-PSP mode fails closed cleanly on online checkouts before stock/coupon/`idempotency_keys` allocation until a PSP is selected and onboarded; setting `COD_ONLY_MODE=true` further defaults omitted `paymentMethod` to `'Pay on Delivery'` and blocks non-COD checkout with `503 ONLINE_PAYMENT_DISABLED_COD_ONLY`).
+  - Manual COD return refunds use `provider_id = 'MANUAL_COD_BANK_TRANSFER'` and stage as `PENDING` on COA `2090` with zero external payout calls; `COMPLETED` settlement occurs solely after finance enters a unique bank `utrNumber` via `POST /api/v1/admin/refunds/:refundId/confirm-cod-disbursement`.
   - Webhook processing handles HMAC-SHA256 signature verification and durable deduplication.
 
 ---
