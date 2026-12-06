@@ -4940,7 +4940,7 @@ async function runSprint16_7RealPostgresCodPilotChecks(ctx: {
        wallet_balance, floating_cash_balance, floating_cash_limit,
        cod_restricted, cod_restriction_reason, active_cod_dispute_count, is_payout_held
      ) VALUES (
-       $1, $2, $3, 'PG16 S167 Pilot Rider', $4, 'motorcycle', 'AVAILABLE', 'VERIFIED',
+       $1, $2, $3, 'PG16 S167 Pilot Rider', $4, 'motorcycle', 'AVAILABLE', 'GREEN',
        12.925, 77.705, 20.00, 4.90,
        1000.00, 0.00, 50000.00,
        FALSE, NULL, 0, FALSE
