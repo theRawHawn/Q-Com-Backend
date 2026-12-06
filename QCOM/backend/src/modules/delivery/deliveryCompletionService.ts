@@ -5,9 +5,9 @@ import { settlementAllocationService } from '../settlements/settlementAllocation
 import { liveLocationService } from '../realtime/liveLocationService.js';
 import { add, subtract, toDecimal, roundCurrency } from '../pricing/money.js';
 import { bumpGeoCacheIfCapacityCapped } from '../geo/geoCache.js';
+import { isCodPaymentMethod } from '../ledger/ledgerService.js';
 
 const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-const COD_PAYMENT_METHODS = new Set(['pay on delivery', 'cod', 'cash on delivery']);
 const ACTIVE_TRIP_STATUSES = ['ACCEPTED', 'ARRIVED_AT_PICKUP', 'PICKED_UP', 'ARRIVED_AT_DROP'] as const;
 const MAX_OTP_FAILED_ATTEMPTS = 5;
 
@@ -433,8 +433,7 @@ export class DeliveryCompletionService {
           );
         }
 
-        const pmLower = String(order.payment_method || '').trim().toLowerCase();
-        const isCodOrder = COD_PAYMENT_METHODS.has(pmLower);
+        const isCodOrder = isCodPaymentMethod(order.payment_method);
         if (!isCodOrder && order.payment_status !== 'PAID') {
           throw new DeliveryTaskError(
             409,

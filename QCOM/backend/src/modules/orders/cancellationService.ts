@@ -318,7 +318,7 @@ export class CancellationService {
       if (hasReserved) {
         await inventoryService.releaseStock(orderId, client);
       }
-    } else if (o.payment_status === 'PAID' || o.payment_method === 'Pay on Delivery') {
+    } else if (o.payment_status === 'PAID' || isCodPaymentMethod(o.payment_method)) {
       await inventoryService.restockCommittedStock(orderId, client);
     }
   }

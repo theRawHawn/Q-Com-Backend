@@ -419,6 +419,7 @@ async function runPostgresChecks(
       assert.ok(applied.some((name) => name.startsWith('034_')), 'Fresh database must apply migration 034.');
       assert.ok(applied.some((name) => name.startsWith('035_')), 'Fresh database must apply migration 035.');
       assert.ok(applied.some((name) => name.startsWith('036_')), 'Fresh database must apply migration 036.');
+      assert.ok(applied.some((name) => name.startsWith('037_')), 'Fresh database must apply migration 037.');
       assert.deepEqual(await runMigrations({ poolOverride: freshPool }), [], 'A migration rerun must apply no changes.');
 
       const previousFiles = migrationFiles.filter((migration) => Number(migration.version) < 25);
@@ -451,6 +452,7 @@ async function runPostgresChecks(
       assert.ok(upgradeApplied.some((name) => name.startsWith('034_')), 'Upgrade must apply migration 034.');
       assert.ok(upgradeApplied.some((name) => name.startsWith('035_')), 'Upgrade must apply migration 035.');
       assert.ok(upgradeApplied.some((name) => name.startsWith('036_')), 'Upgrade must apply migration 036.');
+      assert.ok(upgradeApplied.some((name) => name.startsWith('037_')), 'Upgrade must apply migration 037.');
       const upgradedAlertTable = await upgradePool.query<{ table_name: string }>(
         `SELECT table_name FROM information_schema.tables
          WHERE table_schema = current_schema() AND table_name = 'operational_alert_events'`
@@ -671,8 +673,17 @@ async function runPostgresChecks(
         redisModule,
         redisUrl,
       });
+      await runSprint16_7RealPostgresCodPilotChecks({
+        adminUrl,
+        adminPool,
+        freshName,
+        freshPool,
+        createdDatabases,
+        redisModule,
+        redisUrl,
+      });
 
-      console.log('PostgreSQL 16 + PostGIS fresh/upgrade migrations (001-036), Sprint 15.7-16.6 privilege isolation, spatial indexes, multi-instance, unforced planner, backup/restore, WAL/PITR, alerting, concurrency & load/soak checks passed.');
+      console.log('PostgreSQL 16 + PostGIS fresh/upgrade migrations (001-037), Sprint 15.7-16.7 privilege isolation, spatial indexes, multi-instance, unforced planner, COD-only pilot concurrency, backup/restore, WAL/PITR, alerting, concurrency & load/soak checks passed.');
     } finally {
       setPool(null);
       await Promise.all([freshPool.end(), upgradePool.end()]);
@@ -3574,7 +3585,7 @@ async function runSprint16_5PostgisChecks(ctx: {
 async function runHttpServerWorker(): Promise<void> {
   process.env.NODE_ENV = 'test';
   process.env.FORCE_REDIS = '1';
-  process.env.PAYMENT_MODE = 'mock';
+  process.env.PAYMENT_MODE = process.env.PAYMENT_MODE || 'mock';
   process.env.DATABASE_SSL_MODE = 'disable';
   const http = await import('node:http');
   const pgMod = await import('pg');
@@ -3725,20 +3736,23 @@ async function runSprint16_6RealPostgresPostgisMultiInstanceChecks(ctx: {
     await upg035MigratorPool.query(
       `INSERT INTO cities (code, name, state, state_code, status) VALUES ('UPG35-CITY', 'Upgrade 35 City', 'Karnataka', '29', 'ACTIVE')`
     );
-    const applied036Only = await runMigrations({ poolOverride: upg035MigratorPool });
-    assert.deepEqual(
-      applied036Only,
-      ['036_sprint16_6_geo_integrity_and_indexes.sql'],
-      '035 -> 036 upgrade as NOSUPERUSER qcom_migrator must apply strictly 036'
+    const appliedAfter35 = await runMigrations({ poolOverride: upg035MigratorPool });
+    assert.ok(
+      appliedAfter35.includes('036_sprint16_6_geo_integrity_and_indexes.sql'),
+      '035+ upgrade as NOSUPERUSER qcom_migrator must apply migration 036'
     );
-    assert.deepEqual(await runMigrations({ poolOverride: upg035MigratorPool }), [], 'Repeated runner after 036 must return []');
+    assert.ok(
+      appliedAfter35.includes('037_sprint16_7_cod_pilot_safety.sql'),
+      '035+ upgrade as NOSUPERUSER qcom_migrator must apply migration 037'
+    );
+    assert.deepEqual(await runMigrations({ poolOverride: upg035MigratorPool }), [], 'Repeated runner after 037 must return []');
     const upgCityCheck = await upg035MigratorPool.query(`SELECT code FROM cities WHERE code = 'UPG35-CITY'`);
-    assert.equal(upgCityCheck.rowCount, 1, 'Existing 035 geo data must be preserved after 036 upgrade');
+    assert.equal(upgCityCheck.rowCount, 1, 'Existing 035 geo data must be preserved after 036+ upgrade');
     const upgIdxCheck = await upg035MigratorPool.query(
-      `SELECT indexname FROM pg_indexes WHERE schemaname = 'public' AND indexname IN ('idx_delivery_areas_active_boundary', 'idx_sdaa_delivery_area_active')`
+      `SELECT indexname FROM pg_indexes WHERE schemaname = 'public' AND indexname IN ('idx_delivery_areas_active_boundary', 'idx_sdaa_delivery_area_active', 'uq_refunds_manual_utr')`
     );
-    assert.equal(upgIdxCheck.rowCount, 2, '036 indexes must be present after 035 -> 036 upgrade');
-    console.log('✓ [PG16-16.6] Explicit 035 -> 036 upgrade as NOSUPERUSER qcom_migrator verified.');
+    assert.equal(upgIdxCheck.rowCount, 3, '036 and 037 indexes must be present after 035+ upgrade');
+    console.log('✓ [PG16-16.6] Explicit 035 -> 036/037 upgrade as NOSUPERUSER qcom_migrator verified.');
   } finally {
     if (upgTempDir) await fs.rm(upgTempDir, { recursive: true, force: true }).catch(() => {});
     setPool(freshPool);
@@ -4772,6 +4786,473 @@ async function runSprint16_6RealPostgresPostgisMultiInstanceChecks(ctx: {
   }
 
   console.log('✓ [PG16-16.6] Unforced PG16 query planner & 220/1,000/10,000 polygon benchmarks verified.');
+}
+
+async function runSprint16_7RealPostgresCodPilotChecks(ctx: {
+  adminUrl: URL;
+  adminPool: import('pg').Pool;
+  freshName: string;
+  freshPool: import('pg').Pool;
+  createdDatabases: string[];
+  redisModule: typeof import('../../src/database/redis.js');
+  redisUrl: URL;
+}): Promise<void> {
+  const { adminUrl, adminPool, freshName, freshPool, redisModule, redisUrl } = ctx;
+  const crypto = await import('node:crypto');
+  const { fork } = await import('node:child_process');
+  const { setPool } = await import('../../src/database/connection.js');
+  const {
+    provisionLeastPrivilegeRoles,
+    applyPostMigrationRoleGrants,
+    buildRoleConnectionUrl,
+  } = await import('../../scripts/provision-db-roles.js');
+  const { geoAdminService } = await import('../../src/modules/geo/geoAdminService.js');
+  const { serviceabilityService } = await import('../../src/modules/geo/serviceabilityService.js');
+  const { returnService } = await import('../../src/modules/orders/returnService.js');
+  const { deliveryCompletionService } = await import('../../src/modules/delivery/deliveryCompletionService.js');
+  const { ledgerService } = await import('../../src/modules/ledger/ledgerService.js');
+  const { signAccessToken } = await import('../../src/modules/auth/jwt.js');
+
+  console.log('\n[PG16-16.7] Running Sprint 16.7 Real PostgreSQL 16 + PostGIS + Redis 7 Multi-Instance COD-Only Pilot Gate...');
+  setPool(freshPool);
+
+  // Verify Migration 037 objects exist on freshPool
+  const coa2090 = await freshPool.query(
+    `SELECT account_code, category, normal_balance FROM general_ledger_accounts WHERE account_code = '2090'`
+  );
+  assert.equal(coa2090.rowCount, 1, 'COA 2090 Customer Refund Payable must be seeded in real PG16');
+  const utrIdx = await freshPool.query(
+    `SELECT indexname FROM pg_indexes WHERE schemaname = 'public' AND indexname = 'uq_refunds_manual_utr'`
+  );
+  assert.equal(utrIdx.rowCount, 1, 'Partial unique index uq_refunds_manual_utr must exist in real PG16');
+
+  // Provision runtime URL for two COD_ONLY_MODE=true, PAYMENT_MODE=none HTTP workers
+  const pilotPw = {
+    migratorPassword: `S167Mig_${crypto.randomBytes(6).toString('hex')}`,
+    appRuntimePassword: `S167Rt_${crypto.randomBytes(6).toString('hex')}`,
+    readOnlyPassword: `S167Ro_${crypto.randomBytes(6).toString('hex')}`,
+  };
+  await provisionLeastPrivilegeRoles(adminPool, freshName, pilotPw);
+  await applyPostMigrationRoleGrants(freshPool);
+  const sharedRuntimeUrl = buildRoleConnectionUrl(adminUrl.toString(), 'qcom_app_runtime', pilotPw.appRuntimePassword, freshName);
+  const sharedJwtSecret = process.env.JWT_SECRET || 'qcom_ci_test_jwt_secret_token_1234567890';
+
+  const spawnCodOnlyWorker = async (): Promise<{ child: import('node:child_process').ChildProcess; baseUrl: string }> => {
+    const child = fork(scriptPath, [], {
+      env: {
+        ...process.env,
+        QCOM_IT_HTTP_WORKER: '1',
+        NODE_ENV: 'test',
+        FORCE_REDIS: '1',
+        PAYMENT_MODE: 'none',
+        COD_ONLY_MODE: 'true',
+        DATABASE_SSL_MODE: 'disable',
+        DATABASE_URL: sharedRuntimeUrl,
+        REDIS_URL: redisUrl.toString(),
+        JWT_SECRET: sharedJwtSecret,
+        JWT_ACCESS_SECRET: sharedJwtSecret,
+      },
+      stdio: ['ignore', 'inherit', 'inherit', 'ipc'],
+    });
+    const port = await new Promise<number>((resolve, reject) => {
+      child.once('message', (msg: any) => {
+        if (msg?.ready && typeof msg.port === 'number') resolve(msg.port);
+        else reject(new Error('COD_ONLY HTTP worker failed to send ready port'));
+      });
+      child.once('error', reject);
+      child.once('exit', (code) => reject(new Error(`COD_ONLY HTTP worker exited early with code ${code}`)));
+    });
+    return { child, baseUrl: `http://127.0.0.1:${port}` };
+  };
+
+  const stopWorker = async (w: { child: import('node:child_process').ChildProcess }) => {
+    if (w.child.exitCode === null && w.child.signalCode === null) {
+      if (w.child.connected) w.child.send({ stop: true });
+      else w.child.kill('SIGTERM');
+    }
+    if (w.child.exitCode === null && w.child.signalCode === null) {
+      await new Promise<void>((resolve) => w.child.once('exit', () => resolve()));
+    }
+  };
+
+  // Setup isolated synthetic city/zone/merchant/product and non-overlapping pilot coordinates
+  const custId = (await freshPool.query(`SELECT id FROM users ORDER BY created_at ASC LIMIT 1`)).rows[0].id as string;
+  const merchantId = (await freshPool.query(`SELECT id FROM merchants WHERE merchant_code = 'MERCH-BLR-01' LIMIT 1`)).rows[0].id as string;
+  const prodId = (
+    await freshPool.query(
+      `SELECT p.id FROM products p JOIN store_inventory si ON si.product_id = p.id
+       WHERE si.merchant_id = $1 AND si.is_available = TRUE LIMIT 1`,
+      [merchantId]
+    )
+  ).rows[0].id as string;
+
+  await freshPool.query(
+    `UPDATE merchants SET status = 'ACTIVE', is_online = TRUE, is_paused = FALSE, pause_reason = NULL, service_radius_meters = 2000000 WHERE id = $1`,
+    [merchantId]
+  );
+
+  const actor = { actorId: custId, actorRole: 'SUPER_ADMIN', ipAddress: '127.0.0.1' };
+  const s167City = await geoAdminService.createCity(
+    { code: 'PG16-S167-CITY', name: 'PG16 S167 COD Pilot City', state: 'Karnataka', stateCode: '29', status: 'ACTIVE', maxDeliveryDistanceMeters: 2000000 },
+    actor
+  );
+  const s167Zone = await geoAdminService.createZone(
+    { cityId: s167City.id, code: 'PG16-S167-ZONE', name: 'PG16 S167 COD Zone', status: 'ACTIVE' },
+    actor
+  );
+
+  // Actors for RBAC & SoD across PG16
+  const adminRoleRow = (await freshPool.query(`SELECT id FROM roles WHERE code = 'SUPER_ADMIN' LIMIT 1`)).rows[0];
+  const opsRoleRow = (await freshPool.query(`SELECT id FROM roles WHERE code = 'OPERATIONS' LIMIT 1`)).rows[0];
+  const finRoleRow = (await freshPool.query(`SELECT id FROM roles WHERE code = 'FINANCE_ADMIN' LIMIT 1`)).rows[0];
+
+  const makeUserWithSession = async (phone: string, email: string, name: string, roleId: string, roleCode: string) => {
+    const uid = crypto.randomUUID();
+    await freshPool.query(
+      `INSERT INTO users (id, phone, name, email, is_phone_verified) VALUES ($1, $2, $3, $4, TRUE)`,
+      [uid, phone, name, email]
+    );
+    await freshPool.query(`INSERT INTO user_roles (user_id, role_id) VALUES ($1, $2) ON CONFLICT DO NOTHING`, [uid, roleId]);
+    const sid = (
+      await freshPool.query(
+        `INSERT INTO auth_sessions (user_id, token_version, status, expires_at) VALUES ($1, 1, 'ACTIVE', NOW() + INTERVAL '2 hours') RETURNING id`,
+        [uid]
+      )
+    ).rows[0].id as string;
+    const token = signAccessToken({ sub: uid, session_id: sid, token_version: 1, roles: [roleCode] }, sharedJwtSecret);
+    return { uid, token };
+  };
+
+  const randDigits = () => String(Math.floor(10000000 + Math.random() * 89999999));
+  const superAdmin = await makeUserWithSession(`+9191${randDigits()}`, `s167_sa_${Date.now()}@qcom.local`, 'PG16 S167 Admin', adminRoleRow.id, 'SUPER_ADMIN');
+  const opsAdmin = await makeUserWithSession(`+9192${randDigits()}`, `s167_ops_${Date.now()}@qcom.local`, 'PG16 S167 Ops', opsRoleRow.id, 'OPERATIONS');
+  const finAdmin = await makeUserWithSession(`+9193${randDigits()}`, `s167_fin_${Date.now()}@qcom.local`, 'PG16 S167 Finance', finRoleRow.id, 'FINANCE_ADMIN');
+  const custSessId = (
+    await freshPool.query(
+      `INSERT INTO auth_sessions (user_id, token_version, status, expires_at) VALUES ($1, 1, 'ACTIVE', NOW() + INTERVAL '2 hours') RETURNING id`,
+      [custId]
+    )
+  ).rows[0].id as string;
+  const custToken = signAccessToken({ sub: custId, session_id: custSessId, token_version: 1, roles: ['CUSTOMER'] }, sharedJwtSecret);
+
+  const riderRow = (await freshPool.query(`SELECT id, user_id FROM riders WHERE phone = '+91-9812345678' LIMIT 1`)).rows[0];
+  const riderId = riderRow.id as string;
+  const riderUserId = riderRow.user_id as string;
+  await freshPool.query(
+    `UPDATE riders
+     SET status = 'AVAILABLE', floating_cash_balance = 0.00, floating_cash_limit = 50000.00,
+         cod_restricted = FALSE, cod_restriction_reason = NULL, active_cod_dispute_count = 0,
+         wallet_balance = 1000.00, updated_at = NOW()
+     WHERE id = $1`,
+    [riderId]
+  );
+  const riderSessId = (
+    await freshPool.query(
+      `INSERT INTO auth_sessions (user_id, token_version, status, expires_at) VALUES ($1, 1, 'ACTIVE', NOW() + INTERVAL '2 hours') RETURNING id`,
+      [riderUserId]
+    )
+  ).rows[0].id as string;
+  const riderToken = signAccessToken({ sub: riderUserId, session_id: riderSessId, token_version: 1, roles: ['RIDER'] }, sharedJwtSecret);
+
+  const w1 = await spawnCodOnlyWorker();
+  const w2 = await spawnCodOnlyWorker();
+  try {
+    const reqJson = async (
+      base: string,
+      method: string,
+      urlPath: string,
+      token?: string,
+      body?: unknown,
+      extraHeaders?: Record<string, string>
+    ) => {
+      const r = await fetch(`${base}${urlPath}`, {
+        method,
+        headers: {
+          'Content-Type': 'application/json',
+          ...(token ? { Authorization: `Bearer ${token}` } : {}),
+          ...(extraHeaders || {}),
+        },
+        body: body !== undefined ? JSON.stringify(body) : undefined,
+      });
+      return { status: r.status, data: await r.json().catch(() => ({})) };
+    };
+
+    // 1. Readiness & Fail-Closed Online Checkout under PAYMENT_MODE=none + COD_ONLY_MODE=true
+    const [r1, r2] = await Promise.all([
+      reqJson(w1.baseUrl, 'GET', '/ready'),
+      reqJson(w2.baseUrl, 'GET', '/health/ready'),
+    ]);
+    assert.equal(r1.status, 200);
+    assert.equal(r1.data.payments.codOnlyMode, true);
+    assert.equal(r1.data.payments.onlinePaymentsAvailable, false);
+    assert.equal(r2.status, 200);
+    assert.equal(r2.data.payments.codOnlyMode, true);
+
+    const invArea = await geoAdminService.createDeliveryArea(
+      {
+        cityId: s167City.id,
+        zoneId: s167Zone.id,
+        code: 'S167-PG-INV',
+        name: 'PG16 Inventory Race Area',
+        status: 'ACTIVE',
+        maxConcurrentOrders: 100,
+        boundary: { type: 'Polygon', coordinates: [[[78.100, 13.100], [78.110, 13.100], [78.110, 13.110], [78.100, 13.110], [78.100, 13.100]]] },
+      },
+      actor
+    );
+    await geoAdminService.assignStoreToDeliveryArea({ deliveryAreaId: invArea.deliveryArea.id, merchantId, priorityRank: 1, maxDeliveryDistanceMeters: 2000000 }, actor);
+
+    const onlineRej = await reqJson(
+      w1.baseUrl,
+      'POST',
+      '/api/v1/orders/create',
+      custToken,
+      {
+        merchantId,
+        items: [{ productId: prodId, quantity: 1 }],
+        paymentMethod: 'Instant UPI',
+        placeOfSupplyStateCode: '29',
+        deliveryLocation: { address: 'Online Rejected PG16', latitude: 13.105, longitude: 78.105 },
+      },
+      { 'Idempotency-Key': `pg16_s167_upi_${Date.now()}` }
+    );
+    assert.equal(onlineRej.status, 503);
+    assert.equal(onlineRej.data.error, 'ONLINE_PAYMENT_DISABLED_COD_ONLY');
+
+    // 2. Real PG16 Inventory Race: 50 concurrent buyers vs stock of 10 across 2 Express processes
+    await freshPool.query(
+      `UPDATE store_inventory SET stock_count = 10, reserved_count = 0, is_available = TRUE WHERE merchant_id = $1 AND product_id = $2`,
+      [merchantId, prodId]
+    );
+    const invRaceRes = await Promise.all(
+      Array.from({ length: 50 }, (_, idx) =>
+        reqJson(
+          idx % 2 === 0 ? w1.baseUrl : w2.baseUrl,
+          'POST',
+          '/api/v1/orders/create',
+          custToken,
+          {
+            merchantId,
+            items: [{ productId: prodId, quantity: 1 }],
+            paymentMethod: 'cash_on_delivery',
+            placeOfSupplyStateCode: '29',
+            deliveryLocation: { address: `Inv Race ${idx}`, latitude: 13.105, longitude: 78.105 },
+          },
+          { 'Idempotency-Key': `pg16_s167_inv50_${idx}_${Date.now()}` }
+        )
+      )
+    );
+    const invWins = invRaceRes.filter((r) => r.status === 200);
+    assert.equal(invWins.length, 10, `50 buyers vs stock 10 must yield strictly 10 COD orders, got ${invWins.length}`);
+    const invRowAfter = (
+      await freshPool.query(`SELECT stock_count, reserved_count FROM store_inventory WHERE merchant_id = $1 AND product_id = $2`, [merchantId, prodId])
+    ).rows[0];
+    assert.equal(Number(invRowAfter.stock_count) - Number(invRowAfter.reserved_count), 0, 'Available stock must hit strictly 0 with zero oversell');
+
+    // 3. Real PG16 Capacity Race + Latency Benchmark: 100 concurrent buyers vs cap of 20 across 2 Express processes
+    await freshPool.query(
+      `UPDATE store_inventory SET stock_count = 5000, reserved_count = 0, is_available = TRUE WHERE merchant_id = $1 AND product_id = $2`,
+      [merchantId, prodId]
+    );
+    const capArea = await geoAdminService.createDeliveryArea(
+      {
+        cityId: s167City.id,
+        zoneId: s167Zone.id,
+        code: 'S167-PG-CAP20',
+        name: 'PG16 Cap20 Race Area',
+        status: 'ACTIVE',
+        maxConcurrentOrders: 20,
+        boundary: { type: 'Polygon', coordinates: [[[78.200, 13.200], [78.210, 13.200], [78.210, 13.210], [78.200, 13.210], [78.200, 13.200]]] },
+      },
+      actor
+    );
+    await geoAdminService.assignStoreToDeliveryArea({ deliveryAreaId: capArea.deliveryArea.id, merchantId, priorityRank: 1, maxDeliveryDistanceMeters: 2000000 }, actor);
+
+    const capLatencies: number[] = [];
+    const capStart = performance.now();
+    const capRace100 = await Promise.all(
+      Array.from({ length: 100 }, async (_, idx) => {
+        const t0 = performance.now();
+        const res = await reqJson(
+          idx % 2 === 0 ? w1.baseUrl : w2.baseUrl,
+          'POST',
+          '/api/v1/orders/create',
+          custToken,
+          {
+            merchantId,
+            items: [{ productId: prodId, quantity: 1 }],
+            paymentMethod: 'cash_on_delivery',
+            placeOfSupplyStateCode: '29',
+            deliveryLocation: { address: `Cap Race ${idx}`, latitude: 13.205, longitude: 78.205 },
+          },
+          { 'Idempotency-Key': `pg16_s167_cap100_${idx}_${Date.now()}` }
+        );
+        capLatencies.push(performance.now() - t0);
+        return res;
+      })
+    );
+    const capWallMs = performance.now() - capStart;
+    capLatencies.sort((a, b) => a - b);
+    const capPct = (p: number) => Number(capLatencies[Math.min(capLatencies.length - 1, Math.floor((p / 100) * capLatencies.length))].toFixed(2));
+    const capWins = capRace100.filter((r) => r.status === 200);
+    assert.equal(capWins.length, 20, `100 buyers vs cap 20 must admit strictly 20 COD orders, got ${capWins.length}`);
+    console.log(
+      `[PG16-16.7 BENCH] 100 concurrent COD checkouts across 2 HTTP workers (cap=20): wallMs=${capWallMs.toFixed(1)} p50=${capPct(50)}ms p95=${capPct(95)}ms p99=${capPct(99)}ms rps=${((100 / Math.max(capWallMs, 1)) * 1000).toFixed(1)}`
+    );
+
+    // 4. Emergency Suspension Race vs Checkouts across 2 HTTP Workers
+    const suspArea = await geoAdminService.createDeliveryArea(
+      {
+        cityId: s167City.id,
+        zoneId: s167Zone.id,
+        code: 'S167-PG-SUSP',
+        name: 'PG16 Emergency Suspension Race',
+        status: 'ACTIVE',
+        maxConcurrentOrders: 50,
+        boundary: { type: 'Polygon', coordinates: [[[78.300, 13.300], [78.310, 13.300], [78.310, 13.310], [78.300, 13.310], [78.300, 13.300]]] },
+      },
+      actor
+    );
+    await geoAdminService.assignStoreToDeliveryArea({ deliveryAreaId: suspArea.deliveryArea.id, merchantId, priorityRank: 1, maxDeliveryDistanceMeters: 2000000 }, actor);
+    await reqJson(w1.baseUrl, 'POST', '/api/v1/serviceability/check', custToken, { latitude: 13.305, longitude: 78.305 });
+    const [suspAction] = await Promise.all([
+      reqJson(w2.baseUrl, 'POST', `/api/v1/admin/geo/delivery-areas/${suspArea.deliveryArea.id}/status`, superAdmin.token, {
+        status: 'SUSPENDED',
+        reason: 'PG16 emergency halt concurrency check',
+      }),
+      ...Array.from({ length: 8 }, (_, idx) =>
+        reqJson(
+          w1.baseUrl,
+          'POST',
+          '/api/v1/orders/create',
+          custToken,
+          {
+            merchantId,
+            items: [{ productId: prodId, quantity: 1 }],
+            paymentMethod: 'cash_on_delivery',
+            placeOfSupplyStateCode: '29',
+            deliveryLocation: { address: `Susp Race ${idx}`, latitude: 13.305, longitude: 78.305 },
+          },
+          { 'Idempotency-Key': `pg16_s167_susp_${idx}_${Date.now()}` }
+        )
+      ),
+    ]);
+    assert.equal(suspAction.status, 200);
+    const postSuspReject = await reqJson(
+      w1.baseUrl,
+      'POST',
+      '/api/v1/orders/create',
+      custToken,
+      {
+        merchantId,
+        items: [{ productId: prodId, quantity: 1 }],
+        paymentMethod: 'cash_on_delivery',
+        placeOfSupplyStateCode: '29',
+        deliveryLocation: { address: 'Guaranteed post-suspend block', latitude: 13.305, longitude: 78.305 },
+      },
+      { 'Idempotency-Key': `pg16_s167_postsusp_${Date.now()}` }
+    );
+    assert.equal(postSuspReject.status, 422);
+
+    // 5. Concurrent Duplicate COD Delivery OTP Race -> COD Collection -> Return QC -> Manual UTR Race -> Remittance SoD
+    const e2eOrderId = invWins[0].data.order.id as string;
+    const e2eTotal = Number(invWins[0].data.order.totalAmount);
+    const e2eOtp = String((await freshPool.query(`SELECT delivery_otp FROM orders WHERE id = $1`, [e2eOrderId])).rows[0].delivery_otp);
+    const tripId = crypto.randomUUID();
+    await freshPool.query(
+      `INSERT INTO delivery_trips (id, order_id, trip_type, rider_id, status, base_fare, distance_fare, surge_fare, total_rider_payout, cod_due_amount)
+       VALUES ($1, $2, 'FORWARD', $3, 'PICKED_UP', 30.00, 15.00, 0.00, 45.00, $4)`,
+      [tripId, e2eOrderId, riderId, e2eTotal]
+    );
+    await freshPool.query(`UPDATE orders SET status = 'out_for_delivery' WHERE id = $1`, [e2eOrderId]);
+
+    const otpRace = await Promise.all(
+      Array.from({ length: 5 }, (_, idx) =>
+        reqJson(idx % 2 === 0 ? w1.baseUrl : w2.baseUrl, 'POST', `/api/tasks/${tripId}/verify-otp`, riderToken, { otp: e2eOtp })
+      )
+    );
+    assert.equal(otpRace.filter((r) => r.status === 200).length, 1, 'Duplicate OTP delivery race must allow strictly 1 completion');
+    assert.equal(otpRace.filter((r) => r.status === 409).length, 4, 'Remaining 4 concurrent OTP completions must return 409');
+    const colCnt = Number((await freshPool.query(`SELECT COUNT(*)::int AS cnt FROM cod_collections WHERE order_id = $1`, [e2eOrderId])).rows[0].cnt);
+    assert.equal(colCnt, 1, 'Strictly 1 cod_collections row may exist after OTP race');
+
+    // Return + QC -> COA 2090 staged -> concurrent confirm-cod-disbursement race -> strictly 1 wins & Trial Balance = 0
+    const oiId = (await freshPool.query(`SELECT id FROM order_items WHERE order_id = $1 LIMIT 1`, [e2eOrderId])).rows[0].id as string;
+    const retReq = await returnService.requestReturn({
+      orderId: e2eOrderId,
+      userId: custId,
+      items: [{ orderItemId: oiId, quantity: 1 }],
+      reasonCode: 'DAMAGED',
+    });
+    const qcRes = await returnService.qcInspectAndResolve({
+      returnId: retReq.returnRequest.id,
+      merchantId,
+      itemDecisions: [{ returnItemId: retReq.returnRequest.items[0].id, qcPassed: true, notes: 'PG16 QC pass' }],
+      qcNotes: 'PG16 return QC verified',
+    });
+    const refundId = qcRes.refund!.id;
+    assert.equal(qcRes.refund?.status, 'PENDING');
+
+    const [disbA, disbB] = await Promise.all([
+      reqJson(
+        w1.baseUrl,
+        'POST',
+        `/api/v1/admin/refunds/${refundId}/confirm-cod-disbursement`,
+        finAdmin.token,
+        { utrNumber: `PG16UTR_A_${Date.now()}`, channel: 'IMPS', notes: 'Worker A disbursement' },
+        { 'Idempotency-Key': `pg16_disb_a_${Date.now()}` }
+      ),
+      reqJson(
+        w2.baseUrl,
+        'POST',
+        `/api/v1/admin/refunds/${refundId}/confirm-cod-disbursement`,
+        finAdmin.token,
+        { utrNumber: `PG16UTR_B_${Date.now()}`, channel: 'NEFT', notes: 'Worker B disbursement' },
+        { 'Idempotency-Key': `pg16_disb_b_${Date.now()}` }
+      ),
+    ]);
+    assert.deepEqual([disbA.status, disbB.status].sort((a, b) => a - b), [200, 409]);
+
+    // Remittance 3-stage SoD across worker1 & worker2
+    const remSub = await reqJson(
+      w1.baseUrl,
+      'POST',
+      '/api/v1/settlements/cod/remittances',
+      riderToken,
+      { riderId, amount: e2eTotal, method: 'CASH_HUB', collectionLocation: 'PG16-HUB' },
+      { 'Idempotency-Key': `pg16_s167_rem_${Date.now()}` }
+    );
+    assert.equal(remSub.status, 201);
+    const remId = remSub.data.remittance.remittanceId as string;
+
+    const remRecv = await reqJson(w2.baseUrl, 'POST', `/api/v1/settlements/cod/remittances/${remId}/receive`, opsAdmin.token, {
+      receivedAmount: e2eTotal,
+      collectionLocation: 'PG16-HUB',
+      evidenceReference: 'PG16-SLIP-1',
+    });
+    assert.equal(remRecv.status, 200);
+
+    const remVer = await reqJson(w1.baseUrl, 'POST', `/api/v1/settlements/cod/remittances/${remId}/verify`, finAdmin.token, {
+      verifiedAmount: e2eTotal,
+    });
+    assert.equal(remVer.status, 200);
+    assert.equal(remVer.data.remittance.status, 'LIABILITY_CLEARED');
+
+    const tb = await ledgerService.getTrialBalance();
+    assert.equal(tb.isBalanced, true, `Real PG16 trial balance must equal 0; diff=${tb.difference}`);
+    assert.equal(tb.difference, 0);
+
+    // 6. Redis unavailable fail-closed check on cached serviceability & rate limiter awareness
+    await redisModule.closeRedis();
+    const svcWithoutRedis = await serviceabilityService.checkServiceability({ latitude: 13.105, longitude: 78.105 });
+    assert.equal(svcWithoutRedis.serviceable, true, 'Serviceability must fall back atomically to PG16 when Redis is closed');
+    await waitForRealRedis(redisModule);
+
+    console.log('✓ [PG16-16.7] Real PG16 + PostGIS + Redis 7 multi-instance COD pilot concurrency, OTP delivery, manual UTR refund, SoD remittance & 0.00 trial balance verified.');
+  } finally {
+    await stopWorker(w1);
+    await stopWorker(w2);
+  }
 }
 
 async function runSuite(): Promise<void> {

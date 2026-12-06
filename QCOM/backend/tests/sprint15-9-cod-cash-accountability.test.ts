@@ -399,18 +399,42 @@ export async function runSprint15_9CodCashAccountabilityTests(): Promise<void> {
       itemDecisions: [{ returnItemId: codRetReq.returnRequest.items[0].id, qcPassed: true, notes: 'Verified damage' }],
       qcNotes: 'Verified damage',
     });
-    assert.strictEqual(codQcRes.refund?.status, 'COMPLETED');
+    assert.strictEqual(codQcRes.refund?.status, 'PENDING');
     assert.ok(codQcRes.refund?.paymentId?.startsWith('cod_coll_'));
-    const codRefundTx = (
-      await pool.query(`SELECT provider_id FROM payment_transactions WHERE refund_id = $1`, [codQcRes.refund?.id])
+    const codRefundTxPending = (
+      await pool.query(`SELECT provider_id, status FROM payment_transactions WHERE refund_id = $1`, [codQcRes.refund?.id])
     ).rows[0];
-    assert.strictEqual(codRefundTx?.provider_id, 'COD_BANK_TRANSFER');
+    assert.strictEqual(codRefundTxPending?.provider_id, 'MANUAL_COD_BANK_TRANSFER');
+    assert.strictEqual(codRefundTxPending?.status, 'PENDING');
+    const codReturnGl2090 = await pool.query(
+      `SELECT account_code, entry_side, amount FROM general_ledger_entries
+       WHERE order_id = $1 AND transaction_type = 'REFUND' AND account_code = '2090' AND entry_side = 'CREDIT'`,
+      [codA1.orderId]
+    );
+    assert.strictEqual(codReturnGl2090.rows.length, 1, 'Returned COD order must stage Customer Refund Payable 2090 before manual UTR payout');
+    assert.strictEqual(Number(codReturnGl2090.rows[0].amount), 333.33);
+    const codPremature1020 = await pool.query(
+      `SELECT COUNT(*)::int AS cnt FROM general_ledger_entries
+       WHERE order_id = $1 AND transaction_type = 'REFUND' AND account_code = '1020' AND entry_side = 'CREDIT'`,
+      [codA1.orderId]
+    );
+    assert.strictEqual(codPremature1020.rows[0].cnt, 0, 'Bank Account 1020 must NOT be credited before real manual UTR confirmation');
+
+    const codDisbursed = await refundService.confirmManualCodRefundDisbursement({
+      refundId: codQcRes.refund!.id,
+      utrNumber: 'UTR_S159_COD_001',
+      channel: 'IMPS',
+      notes: 'Sprint 15.9 manual COD bank refund disbursement',
+      disbursedByUserId: finUserId,
+    });
+    assert.strictEqual(codDisbursed.refund.status, 'COMPLETED');
+    assert.strictEqual(codDisbursed.refund.providerRefundId, 'UTR_S159_COD_001');
     const codReturnGl1020 = await pool.query(
       `SELECT account_code, entry_side, amount FROM general_ledger_entries
        WHERE order_id = $1 AND transaction_type = 'REFUND' AND account_code = '1020' AND entry_side = 'CREDIT'`,
       [codA1.orderId]
     );
-    assert.strictEqual(codReturnGl1020.rows.length, 1, 'Returned COD order must credit Bank Account 1020, not 1010 Gateway Escrow');
+    assert.strictEqual(codReturnGl1020.rows.length, 1, 'Manual COD UTR disbursement must credit Bank Account 1020');
     assert.strictEqual(Number(codReturnGl1020.rows[0].amount), 333.33);
 
     console.log('✓ Group A Passed: Collection integrity, partial/tamper/non-COD/cancelled guards & COD return accounting verified');

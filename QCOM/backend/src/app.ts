@@ -123,6 +123,7 @@ export function createApp(): Express {
     const isProd = env.NODE_ENV === 'production' || process.env.NODE_ENV === 'production';
 
     const activePaymentMode = process.env.PAYMENT_MODE || env.PAYMENT_MODE;
+    const isCodOnlyMode = (process.env.COD_ONLY_MODE ?? String(env.COD_ONLY_MODE)) === 'true';
     const isPaymentConfigured = activePaymentMode !== 'none';
     const paymentStatus = isPaymentConfigured ? 'READY' : 'UNCONFIGURED';
     const paymentProvider = activePaymentMode === 'none'
@@ -147,12 +148,14 @@ export function createApp(): Express {
           ? {
               status: paymentStatus,
               onlinePaymentsAvailable: isPaymentConfigured,
+              codOnlyMode: isCodOnlyMode,
             }
           : {
               status: paymentStatus,
               mode: activePaymentMode,
               provider: paymentProvider,
               onlinePaymentsAvailable: isPaymentConfigured,
+              codOnlyMode: isCodOnlyMode,
             },
         timestamp: new Date().toISOString(),
       });
@@ -173,12 +176,14 @@ export function createApp(): Express {
           ? {
               status: paymentStatus,
               onlinePaymentsAvailable: isPaymentConfigured,
+              codOnlyMode: isCodOnlyMode,
             }
           : {
               status: paymentStatus,
               mode: activePaymentMode,
               provider: paymentProvider,
               onlinePaymentsAvailable: isPaymentConfigured,
+              codOnlyMode: isCodOnlyMode,
             },
         timestamp: new Date().toISOString(),
       });

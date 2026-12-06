@@ -220,7 +220,7 @@ export class PaymentReconciliationService {
            LEFT JOIN payment_receipts pr ON pr.order_id = o.id AND pr.status = 'SUCCESS'
            LEFT JOIN payment_intents pi ON pi.order_id = o.id AND pi.status IN ('CAPTURED', 'PARTIALLY_REFUNDED', 'REFUND_PENDING', 'REFUNDED')
            WHERE o.payment_status IN ('PAID', 'PARTIALLY_REFUNDED')
-             AND o.payment_method != 'Pay on Delivery'
+             AND LOWER(COALESCE(o.payment_method, '')) NOT IN ('pay on delivery', 'cod', 'cash', 'cash on delivery', 'cash_on_delivery', 'pay on jobsite', 'pay on address')
              ${options.orderId ? 'AND o.id = $1' : ''}
              AND pr.id IS NULL
              AND pi.id IS NULL
@@ -271,7 +271,7 @@ export class PaymentReconciliationService {
            FROM orders o
            LEFT JOIN general_ledger_entries gle ON gle.order_id = o.id AND gle.transaction_type = 'PAYMENT'
            WHERE o.payment_status IN ('PAID', 'PARTIALLY_REFUNDED', 'REFUNDED')
-             AND o.payment_method != 'Pay on Delivery'
+             AND LOWER(COALESCE(o.payment_method, '')) NOT IN ('pay on delivery', 'cod', 'cash', 'cash on delivery', 'cash_on_delivery', 'pay on jobsite', 'pay on address')
              ${options.orderId ? 'AND o.id = $1' : ''}
              AND gle.id IS NULL
            LIMIT 200`,
@@ -514,7 +514,7 @@ export class PaymentReconciliationService {
              FROM orders o
              LEFT JOIN delivery_trips dt ON dt.order_id = o.id AND dt.trip_type = 'FORWARD'
              LEFT JOIN cod_collections cc ON cc.order_id = o.id AND cc.status <> 'REVERSED'
-             WHERE LOWER(COALESCE(o.payment_method, '')) IN ('pay on delivery', 'cod', 'cash', 'cash on delivery')
+             WHERE LOWER(COALESCE(o.payment_method, '')) IN ('pay on delivery', 'cod', 'cash', 'cash on delivery', 'cash_on_delivery', 'pay on jobsite', 'pay on address')
                AND o.status = 'delivered'
                ${options.orderId ? 'AND o.id = $1' : ''}`,
             orderFilterParams
@@ -571,7 +571,7 @@ export class PaymentReconciliationService {
              FROM cod_collections cc
              JOIN orders o ON o.id = cc.order_id
              WHERE cc.status <> 'REVERSED'
-               AND LOWER(COALESCE(o.payment_method, '')) NOT IN ('pay on delivery', 'cod', 'cash', 'cash on delivery')
+               AND LOWER(COALESCE(o.payment_method, '')) NOT IN ('pay on delivery', 'cod', 'cash', 'cash on delivery', 'cash_on_delivery', 'pay on jobsite', 'pay on address')
                ${options.orderId ? 'AND cc.order_id = $1' : ''}`,
             orderFilterParams
           );

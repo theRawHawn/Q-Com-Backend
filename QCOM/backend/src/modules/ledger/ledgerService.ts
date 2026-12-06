@@ -65,14 +65,19 @@ function assertNonNegativeMoney(value: number | string, fieldName: string): numb
   return Number(roundCurrency(bn));
 }
 
+export const COD_PAYMENT_METHODS_SQL = "('pay on delivery', 'cod', 'cash', 'cash on delivery', 'cash_on_delivery', 'pay on jobsite', 'pay on address')";
+
 export function isCodPaymentMethod(method?: string | null): boolean {
   if (!method) return false;
   const normalized = String(method).trim().toLowerCase();
   return (
     normalized === 'pay on delivery' ||
     normalized === 'cod' ||
+    normalized === 'cash' ||
     normalized === 'cash on delivery' ||
-    normalized === 'cash_on_delivery'
+    normalized === 'cash_on_delivery' ||
+    normalized === 'pay on jobsite' ||
+    normalized === 'pay on address'
   );
 }
 
@@ -1078,7 +1083,7 @@ export class LedgerService {
     returnId?: string;
     refundId?: string;
     refundNumber?: string;
-    creditAccountCode?: '1010' | '1020';
+    creditAccountCode?: '1010' | '1020' | '2090';
     client?: pg.PoolClient;
   }): Promise<string> {
     const key = params.returnId || params.refundId || params.refundNumber || params.orderId;
@@ -1196,15 +1201,17 @@ export class LedgerService {
       });
     }
 
-    // 3. Credit Cash at Gateway (1010) for prepaid orders or Bank Operating Account (1020) for COD return refunds
+    // 3. Credit Cash at Gateway (1010) for prepaid, Customer Refund Payable (2090) for staged COD, or Bank Operating Account (1020)
     entries.push({
       account: refundOutAccount,
       side: 'CREDIT',
       amount: refundTotal,
       narration:
-        refundOutAccount === '1020'
-          ? `COD bank transfer refund disbursed to customer for order ${params.orderId}`
-          : `Gateway refund disbursed to customer for order ${params.orderId}`,
+        refundOutAccount === '2090'
+          ? `Customer refund payable staged for manual COD disbursement for order ${params.orderId}`
+          : refundOutAccount === '1020'
+            ? `COD bank transfer refund disbursed to customer for order ${params.orderId}`
+            : `Gateway refund disbursed to customer for order ${params.orderId}`,
       orderId: params.orderId,
     });
 
@@ -1254,6 +1261,51 @@ export class LedgerService {
       transactionType: 'REFUND',
       lines: entries,
       client: params.client,
+    });
+  }
+
+  /**
+   * Batch R-DISB: Manual COD Refund Bank/UPI Disbursement Settlement
+   * Clears Customer Refund Payable (2090) when return QC staged it, or expenses via 5030 for standalone discretionary COD refunds,
+   * and credits Bank Operating Account (1020) only once a real manual UTR is recorded.
+   */
+  public async recordManualCodRefundDisbursement(params: {
+    refundId: string;
+    refundNumber: string;
+    orderId: string;
+    amount: number;
+    utrNumber: string;
+    channel: string;
+    debitAccountCode?: '2090' | '5030';
+    client?: pg.PoolClient;
+  }): Promise<string> {
+    const txRef = `TX_COD_RFND_DISB_${params.refundNumber}`;
+    const amount = assertPositiveMoney(params.amount, 'disbursementAmount');
+    const debitAccount = params.debitAccountCode || '2090';
+
+    return this.postJournalBatch({
+      txRef,
+      transactionType: 'REFUND',
+      client: params.client,
+      lines: [
+        {
+          account: debitAccount,
+          side: 'DEBIT',
+          amount,
+          orderId: params.orderId,
+          narration:
+            debitAccount === '2090'
+              ? `Manual COD refund payable cleared for ${params.refundNumber} via ${params.channel} (UTR: ${params.utrNumber})`
+              : `Discretionary manual COD refund expense for ${params.refundNumber} via ${params.channel} (UTR: ${params.utrNumber})`,
+        },
+        {
+          account: '1020',
+          side: 'CREDIT',
+          amount,
+          orderId: params.orderId,
+          narration: `Bank/UPI operating disbursement for COD refund ${params.refundNumber} (UTR: ${params.utrNumber})`,
+        },
+      ],
     });
   }
 

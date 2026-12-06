@@ -21,7 +21,7 @@ import { paymentEventPublisher, PaymentDomainEvent } from './paymentEvents.js';
 import { getPaymentProvider, PaymentProvider, paymentProviderRegistry } from './paymentProvider.js';
 import { paymentLogger } from './paymentLogger.js';
 import { inventoryService } from '../inventory/inventoryService.js';
-import { ledgerService } from '../ledger/ledgerService.js';
+import { ledgerService, isCodPaymentMethod } from '../ledger/ledgerService.js';
 import { bloomFilterService } from '../resilience/bloomFilterService.js';
 import { financialWebhookService } from './financialWebhookService.js';
 import { refundService } from './refundService.js';
@@ -254,7 +254,7 @@ export class PaymentService {
         }
       }
 
-      if (o.payment_method === 'Pay on Delivery') {
+      if (isCodPaymentMethod(o.payment_method)) {
         throw new Error('COD_ORDER_CANNOT_INITIATE_ONLINE_PAYMENT: Cash on Delivery orders cannot generate online payment intents.');
       }
 
@@ -528,7 +528,7 @@ export class PaymentService {
           );
         }
       }
-      if (o.payment_method === 'Pay on Delivery') {
+      if (isCodPaymentMethod(o.payment_method)) {
         throw new Error('COD_ORDER_CANNOT_INITIATE_ONLINE_PAYMENT: Cash on Delivery orders cannot generate online payment intents.');
       }
       if (o.payment_status === 'PAID' || o.payment_status === 'REFUNDED' || o.payment_status === 'PARTIALLY_REFUNDED') {
@@ -850,7 +850,7 @@ export class PaymentService {
         throw new Error('UNAUTHORIZED_PAYMENT_ACCESS: User is not authorized to verify payment for this order.');
       }
 
-      if (o.payment_method === 'Pay on Delivery') {
+      if (isCodPaymentMethod(o.payment_method)) {
         throw new Error('COD_ORDER_CANNOT_INITIATE_ONLINE_PAYMENT: Cash on Delivery orders cannot be captured through online verification.');
       }
 

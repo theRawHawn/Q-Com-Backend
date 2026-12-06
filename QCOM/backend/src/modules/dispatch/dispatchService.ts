@@ -87,8 +87,23 @@ export class DispatchService {
 
     const topCandidate = scoredCandidates[0].candidate;
 
-    // 3. Persist Assignment & Offer in PostgreSQL with Row Locking
+    // 3. Persist Assignment & Offer in PostgreSQL with Canonical Row Locking (orders -> dispatch_assignments -> riders)
     const execute = async (client: pg.PoolClient) => {
+      const orderLockRes = await client.query(
+        `SELECT id, status, payment_method, total_amount
+         FROM orders
+         WHERE id = $1
+         FOR UPDATE`,
+        [params.orderId]
+      );
+      if (orderLockRes.rows.length === 0) {
+        throw new Error(`ORDER_NOT_FOUND: Order '${params.orderId}' does not exist.`);
+      }
+      const lockedOrder = orderLockRes.rows[0];
+      if (['cancelled', 'delivered', 'returned'].includes(lockedOrder.status)) {
+        throw new Error(`ORDER_NOT_DISPATCHABLE: Order '${params.orderId}' transitioned to '${lockedOrder.status}'.`);
+      }
+
       // Check if order already has an active assignment
       const activeAssignCheck = await client.query(`
         SELECT id, status FROM dispatch_assignments
@@ -443,9 +458,10 @@ export class DispatchService {
         UPDATE dispatch_assignments SET delivery_trip_id = $1 WHERE id = $2
       `, [tripId, offerRow.assignment_id]);
 
-      // Update order status to picking
+      // Update order status to picking if not already packed/out_for_delivery
       await client.query(`
-        UPDATE orders SET status = 'picking' WHERE id = $1 AND status = 'placed'
+        UPDATE orders SET status = 'picking', updated_at = NOW()
+        WHERE id = $1 AND status IN ('placed', 'accepted')
       `, [offerRow.order_id]);
 
       // Stage domain event for post-commit publication

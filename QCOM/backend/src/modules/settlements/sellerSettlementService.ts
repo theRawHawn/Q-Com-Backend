@@ -1057,7 +1057,7 @@ export class SellerSettlementService {
         storeDelayPenalty: Number(roundCurrency(revDelayPenaltyBn)),
         isPostPayout,
         returnId: params.returnId,
-        creditAccountCode: isCodOrder ? '1020' : '1010',
+        creditAccountCode: isCodOrder ? '2090' : '1010',
         client,
       });
 

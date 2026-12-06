@@ -14,6 +14,8 @@ import { TaxEngineError } from '../modules/pricing/taxEngine.js';
 import { CouponPromotionError } from '../modules/pricing/couponPromotionService.js';
 import { geoAdminService } from '../modules/geo/geoAdminService.js';
 import { GeoError } from '../modules/geo/geoTypes.js';
+import { isCodPaymentMethod } from '../modules/ledger/ledgerService.js';
+import { env } from '../config/env.js';
 
 export const orderRouter = Router();
 
@@ -190,8 +192,27 @@ orderRouter.post('/create', authenticate, checkoutRateLimiter, async (req: Reque
     const pid = String(i.id || i.productId || '');
     canonicalItemsMap.set(pid, (canonicalItemsMap.get(pid) || 0) + Number(i.quantity || 1));
   }
-  const isCodOnlyMode = process.env.COD_ONLY_MODE === 'true';
+  const isCodOnlyMode = (process.env.COD_ONLY_MODE ?? String(env.COD_ONLY_MODE)) === 'true';
+  const activePaymentMode = process.env.PAYMENT_MODE || env.PAYMENT_MODE;
   const effectivePaymentMethod = paymentMethod || (isCodOnlyMode ? 'Pay on Delivery' : 'Instant UPI');
+  if (isCodOnlyMode && !isCodPaymentMethod(effectivePaymentMethod)) {
+    res.status(503).json({
+      success: false,
+      error: 'ONLINE_PAYMENT_DISABLED_COD_ONLY',
+      message: `Online payment method '${effectivePaymentMethod}' is disabled while COD_ONLY_MODE=true. Select Cash/Pay on Delivery.`,
+      requestId,
+    });
+    return;
+  }
+  if (activePaymentMode === 'none' && !isCodPaymentMethod(effectivePaymentMethod)) {
+    res.status(503).json({
+      success: false,
+      error: 'PAYMENT_GATEWAY_NOT_CONFIGURED',
+      message: 'Online payment checkout is unavailable while PAYMENT_MODE=none. Select Cash/Pay on Delivery.',
+      requestId,
+    });
+    return;
+  }
   const normalizedPayload = {
     userId: req.auth!.userId,
     items: Array.from(canonicalItemsMap.entries())

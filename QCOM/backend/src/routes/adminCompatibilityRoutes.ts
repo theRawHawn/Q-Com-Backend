@@ -1,5 +1,5 @@
 import { Router, Request, Response } from 'express';
-import { getPool } from '../database/connection.js';
+import { getPool, transaction } from '../database/connection.js';
 import { authenticate } from '../middleware/auth.js';
 import { requireRole } from '../middleware/rbac.js';
 import { safeErrorMessage } from '../middleware/errorHandler.js';
@@ -14,6 +14,7 @@ import { metricsService } from '../modules/observability/metricsService.js';
 import { alertService, ALERT_ESCALATION_POLICY } from '../modules/observability/alertService.js';
 import { REDIS_FAILURE_MATRIX } from '../database/redis.js';
 import { bumpGeoCatalogVersion } from '../modules/geo/geoCache.js';
+import { refundService } from '../modules/payments/refundService.js';
 
 export const adminCompatibilityRouter = Router();
 
@@ -386,87 +387,113 @@ adminCompatibilityRouter.post('/orders/:orderId/assign-rider', authenticate, adm
     return;
   }
 
-  // 2. Validate target rider exists and is active & COD-eligible
-  const riderCheck = await pool.query(
-    `SELECT id, name, status, floating_cash_balance, floating_cash_limit,
-            cod_restricted, cod_restriction_reason, active_cod_dispute_count,
-            cod_ceiling_override_limit, cod_ceiling_override_until
-     FROM riders WHERE id = $1`,
-    [riderId]
-  );
-  if (riderCheck.rows.length === 0) {
-    res.status(404).json({ success: false, error: 'RIDER_NOT_FOUND', message: 'Target rider does not exist.' });
-    return;
-  }
-  const targetRider = riderCheck.rows[0];
-  const orderCheck = await pool.query(
-    `SELECT id, payment_method, total_amount FROM orders WHERE id = $1 LIMIT 1`,
-    [orderId]
-  );
-  if (orderCheck.rows.length > 0 && isCodPaymentMethod(orderCheck.rows[0].payment_method)) {
-    const activeDisputes = parseInt(String(targetRider.active_cod_dispute_count || '0'), 10) || 0;
-    const { effectiveLimit } = codCashAccountabilityService.resolveEffectiveCashCeiling(targetRider);
-    const currentLiability = toDecimal(roundCurrency(targetRider.floating_cash_balance || 0));
-    const orderCodAmt = toDecimal(roundCurrency(orderCheck.rows[0].total_amount || 0));
-    if (
-      targetRider.cod_restricted === true ||
-      activeDisputes > 0 ||
-      currentLiability.gte(effectiveLimit) ||
-      add(currentLiability, orderCodAmt).gt(effectiveLimit)
-    ) {
-      res.status(409).json({
-        success: false,
-        error: 'RIDER_COD_RESTRICTED',
-        message: `Target rider is blocked from receiving COD assignments (reason: ${targetRider.cod_restriction_reason || 'CASH_CEILING_OR_DISPUTE'}).`,
-      });
-      return;
-    }
-  }
-
-  if (targetRider.status === 'SUSPENDED') {
-    res.status(400).json({ success: false, error: 'RIDER_SUSPENDED', message: 'Cannot assign a suspended delivery partner.' });
+  if (!UUID_REGEX.test(orderId) || !UUID_REGEX.test(riderId)) {
+    res.status(400).json({ success: false, error: 'INVALID_ID', message: 'Valid UUIDs are required for orderId and riderId.' });
     return;
   }
 
   try {
-    const updateRes = await pool.query(
-      `UPDATE delivery_trips 
-       SET rider_id = $1, status = 'ACCEPTED', accepted_at = NOW(), updated_at = NOW() 
-       WHERE order_id = $2 AND trip_type = 'FORWARD' AND status IN ('BROADCASTING', 'CREATED', 'OFFERED', 'PENDING')
-       RETURNING id, order_id, status, rider_id`,
-      [riderId, orderId]
-    );
-
-    if (updateRes.rowCount === 0) {
-      const existingTrip = await pool.query(
-        `SELECT id, rider_id, status FROM delivery_trips WHERE order_id = $1 AND trip_type = 'FORWARD' LIMIT 1`,
+    const outcome = await transaction(async (client) => {
+      // Canonical lock ordering: orders -> delivery_trips -> riders
+      const orderCheck = await client.query(
+        `SELECT id, status, payment_method, total_amount FROM orders WHERE id = $1 FOR UPDATE`,
         [orderId]
       );
-      if (existingTrip.rows.length === 0) {
-        res.status(404).json({ success: false, error: 'TRIP_NOT_FOUND', message: 'No delivery trip found for this order.' });
-        return;
+      if (orderCheck.rows.length === 0) {
+        return { errorStatus: 404, error: 'ORDER_NOT_FOUND', message: 'Order does not exist.' };
       }
-      const trip = existingTrip.rows[0];
-      if (['ACCEPTED', 'ARRIVED_AT_PICKUP', 'PICKED_UP', 'ARRIVED_AT_DROP', 'IN_TRANSIT', 'DELIVERED', 'COMPLETED'].includes(trip.status)) {
-        res.status(409).json({
-          success: false,
-          error: 'INVALID_TRIP_STATE',
-          message: `Cannot reassign rider when trip is in active '${trip.status}' status.`,
-          currentStatus: trip.status,
-          currentRiderId: trip.rider_id,
-        });
-        return;
+      const orderRow = orderCheck.rows[0];
+      if (['cancelled', 'delivered', 'returned'].includes(orderRow.status)) {
+        return {
+          errorStatus: 409,
+          error: 'ORDER_NOT_DISPATCHABLE',
+          message: `Cannot assign rider when order is in '${orderRow.status}' status.`,
+        };
       }
-      res.status(409).json({
+
+      const tripRes = await client.query(
+        `SELECT id, rider_id, status FROM delivery_trips WHERE order_id = $1 AND trip_type = 'FORWARD' FOR UPDATE`,
+        [orderId]
+      );
+      if (tripRes.rows.length === 0) {
+        return { errorStatus: 404, error: 'TRIP_NOT_FOUND', message: 'No delivery trip found for this order.' };
+      }
+      const trip = tripRes.rows[0];
+
+      const riderCheck = await client.query(
+        `SELECT id, name, status, floating_cash_balance, floating_cash_limit,
+                cod_restricted, cod_restriction_reason, active_cod_dispute_count,
+                cod_ceiling_override_limit, cod_ceiling_override_until
+         FROM riders WHERE id = $1 FOR UPDATE`,
+        [riderId]
+      );
+      if (riderCheck.rows.length === 0) {
+        return { errorStatus: 404, error: 'RIDER_NOT_FOUND', message: 'Target rider does not exist.' };
+      }
+      const targetRider = riderCheck.rows[0];
+
+      if (isCodPaymentMethod(orderRow.payment_method)) {
+        const activeDisputes = parseInt(String(targetRider.active_cod_dispute_count || '0'), 10) || 0;
+        const { effectiveLimit } = codCashAccountabilityService.resolveEffectiveCashCeiling(targetRider);
+        const currentLiability = toDecimal(roundCurrency(targetRider.floating_cash_balance || 0));
+        const orderCodAmt = toDecimal(roundCurrency(orderRow.total_amount || 0));
+        if (
+          targetRider.cod_restricted === true ||
+          activeDisputes > 0 ||
+          currentLiability.gte(effectiveLimit) ||
+          add(currentLiability, orderCodAmt).gt(effectiveLimit)
+        ) {
+          return {
+            errorStatus: 409,
+            error: 'RIDER_COD_RESTRICTED',
+            message: `Target rider is blocked from receiving COD assignments (reason: ${targetRider.cod_restriction_reason || 'CASH_CEILING_OR_DISPUTE'}).`,
+          };
+        }
+      }
+
+      if (targetRider.status === 'SUSPENDED') {
+        return { errorStatus: 400, error: 'RIDER_SUSPENDED', message: 'Cannot assign a suspended delivery partner.' };
+      }
+
+      if (!['BROADCASTING', 'CREATED', 'OFFERED', 'PENDING'].includes(trip.status)) {
+        if (['ACCEPTED', 'ARRIVED_AT_PICKUP', 'PICKED_UP', 'ARRIVED_AT_DROP', 'IN_TRANSIT', 'DELIVERED', 'COMPLETED'].includes(trip.status)) {
+          return {
+            errorStatus: 409,
+            error: 'INVALID_TRIP_STATE',
+            message: `Cannot reassign rider when trip is in active '${trip.status}' status.`,
+            extra: { currentStatus: trip.status, currentRiderId: trip.rider_id },
+          };
+        }
+        return {
+          errorStatus: 409,
+          error: 'ALREADY_ASSIGNED',
+          message: `Trip is already assigned to rider ${trip.rider_id || 'another rider'}.`,
+          extra: { currentStatus: trip.status },
+        };
+      }
+
+      const updateRes = await client.query(
+        `UPDATE delivery_trips
+         SET rider_id = $1, status = 'ACCEPTED', accepted_at = NOW(), updated_at = NOW()
+         WHERE id = $2
+         RETURNING id, order_id, status, rider_id`,
+        [riderId, trip.id]
+      );
+
+      return { assignedTrip: updateRes.rows[0] };
+    });
+
+    if ('errorStatus' in outcome) {
+      res.status(outcome.errorStatus!).json({
         success: false,
-        error: 'ALREADY_ASSIGNED',
-        message: `Trip is already assigned to rider ${trip.rider_id || 'another rider'}.`,
-        currentStatus: trip.status,
+        error: outcome.error,
+        message: outcome.message,
+        ...(outcome.extra || {}),
       });
       return;
     }
 
-    const assignedTrip = updateRes.rows[0];
+    const assignedTrip = outcome.assignedTrip;
 
     try {
       await recordAuditEvent({
@@ -1154,34 +1181,169 @@ adminCompatibilityRouter.delete('/sellers/:id', authenticate, requireRole(SELLER
 // ---------------------------------------------------------------------------
 
 adminCompatibilityRouter.post('/refunds/:id/approve', authenticate, requireRole(FINANCE_ROLES), adminSensitiveRateLimiter, async (req: Request, res: Response): Promise<void> => {
-  await recordAuditEvent({ actorId: req.auth!.userId, actorType: 'ADMIN', action: 'ADMIN_REFUND_APPROVED', entityType: 'REFUND', entityId: req.params.id, ipAddress: req.ip });
-  res.status(200).json({ success: true, message: 'Refund approved for processing', refundId: req.params.id, status: 'APPROVED' });
+  const { id } = req.params;
+  if (!UUID_REGEX.test(id)) {
+    res.status(400).json({ success: false, error: 'INVALID_ID', message: 'Valid refund UUID is required.' });
+    return;
+  }
+  const pool = getPool();
+  try {
+    const refRes = await pool.query(
+      `SELECT r.id, r.status, r.order_id, o.payment_method
+       FROM refunds r JOIN orders o ON o.id = r.order_id
+       WHERE r.id = $1 LIMIT 1`,
+      [id]
+    );
+    if (refRes.rows.length === 0) {
+      res.status(404).json({ success: false, error: 'REFUND_NOT_FOUND', message: 'Refund not found.' });
+      return;
+    }
+    const row = refRes.rows[0];
+    if (isCodPaymentMethod(row.payment_method)) {
+      const utrNumber = req.body?.utrNumber || req.body?.utr;
+      if (!utrNumber) {
+        res.status(400).json({
+          success: false,
+          error: 'MISSING_UTR_NUMBER',
+          message: 'COD refunds require an authentic manual bank/UPI UTR reference via utrNumber or /api/v1/admin/refunds/:refundId/confirm-cod-disbursement.',
+        });
+        return;
+      }
+      const result = await refundService.confirmManualCodRefundDisbursement({
+        refundId: id,
+        utrNumber,
+        channel: req.body?.channel,
+        notes: req.body?.notes,
+        disbursedByUserId: req.auth!.userId,
+      });
+      res.status(200).json({ success: true, message: 'Manual COD refund disbursement confirmed.', refund: result.refund, status: result.refund.status });
+      return;
+    }
+    const reconciled = await refundService.reconcileRefund(id);
+    await recordAuditEvent({ actorId: req.auth!.userId, actorType: 'ADMIN', action: 'ADMIN_REFUND_APPROVED', entityType: 'REFUND', entityId: id, ipAddress: req.ip });
+    res.status(200).json({ success: true, message: 'Refund reconciled with payment provider.', refund: reconciled, status: reconciled.status });
+  } catch (err: any) {
+    const msg = String(err.message || '');
+    const status = msg.includes('NOT_FOUND') ? 404 : msg.includes('DUPLICATE_UTR') || msg.includes('ALREADY_DISBURSED') || msg.includes('INVALID_REFUND_STATE') ? 409 : 400;
+    res.status(status).json({ success: false, error: msg.split(':')[0]?.trim() || 'REFUND_APPROVE_FAILED', message: safeErrorMessage(err, 'Failed to approve refund.') });
+  }
 });
 
 adminCompatibilityRouter.post('/refunds/:id/reject', authenticate, requireRole(FINANCE_ROLES), adminSensitiveRateLimiter, async (req: Request, res: Response): Promise<void> => {
-  await recordAuditEvent({ actorId: req.auth!.userId, actorType: 'ADMIN', action: 'ADMIN_REFUND_REJECTED', entityType: 'REFUND', entityId: req.params.id, ipAddress: req.ip });
-  res.status(200).json({ success: true, message: 'Refund rejected', refundId: req.params.id, status: 'REJECTED' });
+  const { id } = req.params;
+  if (!UUID_REGEX.test(id)) {
+    res.status(400).json({ success: false, error: 'INVALID_ID', message: 'Valid refund UUID is required.' });
+    return;
+  }
+  const reason = typeof req.body?.reason === 'string' ? req.body.reason.trim() : '';
+  if (!reason) {
+    res.status(400).json({ success: false, error: 'MISSING_REASON', message: 'Rejection reason is required.' });
+    return;
+  }
+  const pool = getPool();
+  try {
+    const updRes = await pool.query(
+      `UPDATE refunds
+       SET status = 'FAILED', reason_description = COALESCE($2, reason_description), updated_at = NOW()
+       WHERE id = $1 AND status IN ('REQUESTED', 'PENDING', 'PROCESSING')
+       RETURNING *`,
+      [id, reason]
+    );
+    if (updRes.rowCount === 0) {
+      const exists = await pool.query(`SELECT status FROM refunds WHERE id = $1`, [id]);
+      if (exists.rows.length === 0) {
+        res.status(404).json({ success: false, error: 'REFUND_NOT_FOUND', message: 'Refund not found.' });
+        return;
+      }
+      res.status(409).json({ success: false, error: 'INVALID_REFUND_STATE', message: `Cannot reject refund in '${exists.rows[0].status}' status.` });
+      return;
+    }
+    await recordAuditEvent({ actorId: req.auth!.userId, actorType: 'ADMIN', action: 'ADMIN_REFUND_REJECTED', entityType: 'REFUND', entityId: id, newState: { reason }, ipAddress: req.ip });
+    res.status(200).json({ success: true, message: 'Refund rejected.', refundId: id, status: 'FAILED' });
+  } catch (err: any) {
+    res.status(500).json({ success: false, error: 'REFUND_REJECT_FAILED', message: safeErrorMessage(err, 'Failed to reject refund.') });
+  }
 });
 
 adminCompatibilityRouter.post('/refunds/:id/hold', authenticate, requireRole(FINANCE_ROLES), adminSensitiveRateLimiter, async (req: Request, res: Response): Promise<void> => {
-  await recordAuditEvent({ actorId: req.auth!.userId, actorType: 'ADMIN', action: 'ADMIN_REFUND_HELD', entityType: 'REFUND', entityId: req.params.id, ipAddress: req.ip });
-  res.status(200).json({ success: true, message: 'Refund placed on administrative hold', refundId: req.params.id, status: 'ON_HOLD' });
+  const { id } = req.params;
+  if (!UUID_REGEX.test(id)) {
+    res.status(400).json({ success: false, error: 'INVALID_ID', message: 'Valid refund UUID is required.' });
+    return;
+  }
+  const pool = getPool();
+  try {
+    const check = await pool.query(`SELECT id, status FROM refunds WHERE id = $1 LIMIT 1`, [id]);
+    if (check.rows.length === 0) {
+      res.status(404).json({ success: false, error: 'REFUND_NOT_FOUND', message: 'Refund not found.' });
+      return;
+    }
+    const curStatus = check.rows[0].status;
+    if (['COMPLETED', 'FAILED', 'REVERSED'].includes(curStatus)) {
+      res.status(409).json({ success: false, error: 'INVALID_REFUND_STATE', message: `Cannot toggle hold on terminal '${curStatus}' refund.` });
+      return;
+    }
+    const nextStatus = curStatus === 'PENDING' ? 'REQUESTED' : 'PENDING';
+    await pool.query(`UPDATE refunds SET status = $2, updated_at = NOW() WHERE id = $1`, [id, nextStatus]);
+    await recordAuditEvent({ actorId: req.auth!.userId, actorType: 'ADMIN', action: 'ADMIN_REFUND_HELD', entityType: 'REFUND', entityId: id, newState: { previousStatus: curStatus, nextStatus }, ipAddress: req.ip });
+    res.status(200).json({ success: true, message: 'Refund status updated.', refundId: id, status: nextStatus });
+  } catch (err: any) {
+    res.status(500).json({ success: false, error: 'REFUND_HOLD_FAILED', message: safeErrorMessage(err, 'Failed to hold refund.') });
+  }
 });
 
 adminCompatibilityRouter.post('/refunds/:id/retry', authenticate, requireRole(FINANCE_ROLES), adminSensitiveRateLimiter, async (req: Request, res: Response): Promise<void> => {
-  await recordAuditEvent({ actorId: req.auth!.userId, actorType: 'ADMIN', action: 'ADMIN_REFUND_RETRIED', entityType: 'REFUND', entityId: req.params.id, ipAddress: req.ip });
-  res.status(200).json({ success: true, message: 'Refund retry queued', refundId: req.params.id, status: 'RETRYING' });
+  const { id } = req.params;
+  if (!UUID_REGEX.test(id)) {
+    res.status(400).json({ success: false, error: 'INVALID_ID', message: 'Valid refund UUID is required.' });
+    return;
+  }
+  try {
+    const reconciled = await refundService.reconcileRefund(id);
+    await recordAuditEvent({ actorId: req.auth!.userId, actorType: 'ADMIN', action: 'ADMIN_REFUND_RETRIED', entityType: 'REFUND', entityId: id, ipAddress: req.ip });
+    res.status(200).json({ success: true, message: 'Refund reconciliation checked.', refund: reconciled, status: reconciled.status });
+  } catch (err: any) {
+    const msg = String(err.message || '');
+    res.status(msg.includes('NOT_FOUND') ? 404 : 400).json({ success: false, error: 'REFUND_RETRY_FAILED', message: safeErrorMessage(err, 'Failed to retry refund.') });
+  }
 });
 
 adminCompatibilityRouter.post('/refunds/create', authenticate, requireRole(FINANCE_ROLES), adminSensitiveRateLimiter, async (req: Request, res: Response): Promise<void> => {
-  const refundId = `ref_${Date.now()}`;
-  await recordAuditEvent({ actorId: req.auth!.userId, actorType: 'ADMIN', action: 'ADMIN_MANUAL_REFUND_CREATED', entityType: 'REFUND', entityId: refundId, ipAddress: req.ip });
-  res.status(200).json({ success: true, message: 'Manual refund created', refundId });
+  const { orderId, amount, reasonCode, reasonDescription } = req.body || {};
+  if (!orderId) {
+    res.status(400).json({ success: false, error: 'MISSING_ORDER_ID', message: 'orderId is required.' });
+    return;
+  }
+  try {
+    const result = await refundService.createRefund({
+      orderId,
+      amount: amount !== undefined ? Number(amount) : undefined,
+      reasonCode: reasonCode || 'ADMIN_DISPUTE_RESOLUTION',
+      reasonDescription,
+      createdBy: req.auth!.userId,
+    });
+    await recordAuditEvent({ actorId: req.auth!.userId, actorType: 'ADMIN', action: 'ADMIN_MANUAL_REFUND_CREATED', entityType: 'REFUND', entityId: result.refund.id, ipAddress: req.ip });
+    res.status(result.isDuplicate ? 200 : 201).json({ success: true, message: 'Manual refund created', refundId: result.refund.id, refund: result.refund });
+  } catch (err: any) {
+    const msg = String(err.message || '');
+    res.status(msg.includes('NOT_FOUND') ? 404 : 400).json({ success: false, error: msg.split(':')[0]?.trim() || 'REFUND_CREATE_FAILED', message: safeErrorMessage(err, 'Failed to create refund.') });
+  }
 });
 
 adminCompatibilityRouter.post('/refunds/disputes/:id/resolve', authenticate, requireRole(FINANCE_ROLES), adminSensitiveRateLimiter, async (req: Request, res: Response): Promise<void> => {
-  await recordAuditEvent({ actorId: req.auth!.userId, actorType: 'ADMIN', action: 'ADMIN_DISPUTE_RESOLVED', entityType: 'DISPUTE', entityId: req.params.id, ipAddress: req.ip });
-  res.status(200).json({ success: true, message: 'Dispute resolved successfully', disputeId: req.params.id });
+  const { id } = req.params;
+  if (!UUID_REGEX.test(id)) {
+    res.status(400).json({ success: false, error: 'INVALID_ID', message: 'Valid dispute UUID is required.' });
+    return;
+  }
+  const pool = getPool();
+  const check = await pool.query(`SELECT id FROM cod_cash_disputes WHERE id = $1 LIMIT 1`, [id]).catch(() => ({ rows: [] }));
+  if (check.rows.length === 0) {
+    res.status(404).json({ success: false, error: 'DISPUTE_NOT_FOUND', message: 'Dispute record not found. Use /api/v1/settlements/cod/disputes/:disputeId/resolve for COD disputes.' });
+    return;
+  }
+  await recordAuditEvent({ actorId: req.auth!.userId, actorType: 'ADMIN', action: 'ADMIN_DISPUTE_RESOLVED', entityType: 'DISPUTE', entityId: id, ipAddress: req.ip });
+  res.status(200).json({ success: true, message: 'Dispute acknowledged', disputeId: id });
 });
 
 // ---------------------------------------------------------------------------

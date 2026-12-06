@@ -13,6 +13,7 @@ import {
 import { outboxService } from '../outbox/outboxService.js';
 import { transitionPaymentIntentState, transitionPaymentAttemptState } from '../payments/paymentStateMachine.js';
 import { bumpGeoCacheIfCapacityCapped } from '../geo/geoCache.js';
+import { isCodPaymentMethod } from '../ledger/ledgerService.js';
 
 export class InventoryService {
   /**
@@ -466,7 +467,7 @@ export class InventoryService {
             [orderId]
           );
           const ord = orderCheck.rows[0];
-          if (ord && ord.status !== 'cancelled' && (ord.payment_status === 'PAID' || ord.payment_method === 'Pay on Delivery')) {
+          if (ord && ord.status !== 'cancelled' && (ord.payment_status === 'PAID' || isCodPaymentMethod(ord.payment_method))) {
             const itemRes = await client.query(`
               SELECT o.merchant_id, oi.product_id, oi.quantity
               FROM order_items oi
@@ -574,8 +575,9 @@ export class InventoryService {
         `, [orderId]);
         const order = orderCheck.rows[0];
 
-        // If order exists and is confirmed/paid, commit reservation rather than release
-        if (order && (order.status === 'CONFIRMED' || order.status === 'PAID' || order.payment_status === 'PAID' || order.payment_method === 'Pay on Delivery')) {
+        // If order exists, is not cancelled, and is confirmed/paid/COD, commit reservation rather than release
+        const orderStatusLowerCheck = (order?.status || '').toLowerCase();
+        if (order && orderStatusLowerCheck !== 'cancelled' && (order.status === 'CONFIRMED' || order.status === 'PAID' || order.payment_status === 'PAID' || isCodPaymentMethod(order.payment_method))) {
           await client.query(`
             UPDATE store_inventory
             SET stock_count = GREATEST(0, stock_count - $3::int),

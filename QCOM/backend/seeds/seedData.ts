@@ -143,6 +143,7 @@ export async function runSeeds(poolOverride?: pg.Pool): Promise<void> {
       { code: '2060', name: 'Logistics Withholding Payable', category: 'LIABILITY', normal: 'CREDIT', desc: 'Contractor TDS withheld payable via Form 26Q' },
       { code: '2070', name: 'Output GST Liability on Platform Fees', category: 'LIABILITY', normal: 'CREDIT', desc: 'GST collected on commission, delivery & handling' },
       { code: '2080', name: 'Unidentified / Excess COD Cash Suspense', category: 'LIABILITY', normal: 'CREDIT', desc: 'Excess cash remitted by riders above expected COD liability pending reconciliation or return' },
+      { code: '2090', name: 'Customer Refund Payable (Manual COD Disbursement)', category: 'LIABILITY', normal: 'CREDIT', desc: 'Approved COD customer refunds awaiting manual finance bank/UPI UTR disbursement before cash leaves Bank 1020' },
       { code: '4010', name: 'Marketplace Commission Revenue', category: 'REVENUE', normal: 'CREDIT', desc: 'Earned merchant fee under SAC 9983' },
       { code: '4020', name: 'Customer Delivery Fee Revenue', category: 'REVENUE', normal: 'CREDIT', desc: 'Earned logistics revenue under SAC 9968' },
       { code: '4030', name: 'Convenience & Handling Fee Revenue', category: 'REVENUE', normal: 'CREDIT', desc: 'Platform handling fee under SAC 9985' },

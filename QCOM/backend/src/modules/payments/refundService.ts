@@ -8,6 +8,7 @@ import { transitionPaymentIntentState, PaymentState } from './paymentStateMachin
 import { paymentLogger } from './paymentLogger.js';
 import { outboxService } from '../outbox/outboxService.js';
 import { ledgerService, isCodPaymentMethod } from '../ledger/ledgerService.js';
+import { recordAuditEvent } from '../audit/auditService.js';
 import { bloomFilterService } from '../resilience/bloomFilterService.js';
 import { CircuitBreaker } from '../resilience/circuitBreaker.js';
 import { executeWithRetry, isTransientFailure } from '../resilience/retryPolicy.js';
@@ -37,6 +38,10 @@ export interface RefundRecord {
   refundType: 'FULL' | 'PARTIAL';
   status: 'REQUESTED' | 'PENDING' | 'PROCESSING' | 'UNKNOWN' | 'COMPLETED' | 'FAILED' | 'REQUIRES_REVIEW';
   providerRefundId?: string;
+  manualUtrNumber?: string;
+  manualDisbursementChannel?: string;
+  disbursedBy?: string;
+  disbursementNotes?: string;
   idempotencyKey?: string;
   createdBy?: string;
   processedAt?: string;
@@ -350,7 +355,7 @@ export class RefundService {
       }
       capturedCeilingBn = BigNumber.min(orderTotalBn, collectedCodBn);
       paymentId = `cod_coll_${params.orderId.slice(0, 16)}`;
-      providerId = 'COD_BANK_TRANSFER';
+      providerId = 'MANUAL_COD_BANK_TRANSFER';
     } else {
       // Inspect authoritative captured online payment evidence
       const receiptRes = await client.query(
@@ -509,15 +514,17 @@ export class RefundService {
     }
 
     const provider = prepared.isCod ? null : this.getProvider(prepared.providerId);
-    const activeProviderId = prepared.isCod ? 'COD_BANK_TRANSFER' : provider!.providerId;
+    const activeProviderId = prepared.isCod ? 'MANUAL_COD_BANK_TRANSFER' : provider!.providerId;
 
     let providerRefundId: string | undefined;
-    let providerStatus: 'COMPLETED' | 'FAILED' | 'PROCESSING' = 'COMPLETED';
+    let providerStatus: 'COMPLETED' | 'PENDING' | 'FAILED' | 'PROCESSING' = 'COMPLETED';
     let outcomeUnknown = false;
 
     if (prepared.isCod) {
-      providerRefundId = `cod_bank_rfnd_${crypto.randomBytes(6).toString('hex')}`;
-      providerStatus = 'COMPLETED';
+      // COD refunds require real manual bank/UPI transfer + UTR confirmation by Finance Admin.
+      // Never synthesize fake completion IDs or prematurely debit/credit Bank Operating Account 1020.
+      providerRefundId = undefined;
+      providerStatus = 'PENDING';
     } else {
       try {
         const providerRes = await this.circuitBreaker.execute(async () => {
@@ -640,6 +647,49 @@ export class RefundService {
           refundId: prepared.refundRow.id,
           providerId: activeProviderId,
         }, { amount: prepared.requestedAmount, isFullyRefunded });
+      } else if (prepared.isCod && providerStatus === 'PENDING') {
+        await client.query(
+          `UPDATE orders
+           SET payment_status = CASE
+             WHEN EXISTS (SELECT 1 FROM refunds r2 WHERE r2.order_id = $1 AND r2.status = 'COMPLETED')
+               THEN 'PARTIALLY_REFUNDED'
+             WHEN payment_status = 'PAID' THEN 'REFUND_PENDING'
+             ELSE payment_status
+           END,
+           updated_at = NOW()
+           WHERE id = $1`,
+          [orderId]
+        );
+
+        await this.recordRefundTransaction(client, {
+          orderId,
+          refundId: prepared.refundRow.id,
+          paymentIntentId: prepared.paymentIntentId,
+          status: 'PENDING',
+          amount: prepared.requestedAmount,
+          providerId: activeProviderId,
+          externalReference: null,
+          idempotencyKey: prepared.durableIdempotencyKey,
+        });
+
+        await outboxService.stageEvent(client, {
+          eventType: 'RefundInitiated',
+          aggregateType: 'REFUND',
+          aggregateId: prepared.refundRow.id,
+          payload: {
+            refundId: prepared.refundRow.id,
+            orderId,
+            amount: prepared.requestedAmount,
+            manualCodDisbursementRequired: true,
+            note: 'COD return/dispute refund staged as PENDING awaiting manual finance UTR disbursement.',
+          },
+        });
+
+        paymentLogger.log('info', 'COD_REFUND_AWAITING_MANUAL_DISBURSEMENT', {
+          orderId,
+          refundId: prepared.refundRow.id,
+          providerId: activeProviderId,
+        }, { amount: prepared.requestedAmount });
       } else if (outcomeUnknown) {
         await this.recordRefundTransaction(client, {
           orderId,
@@ -784,11 +834,19 @@ export class RefundService {
       return this.mapRow(refund);
     }
 
+    const orderMethodRes = await pool.query(`SELECT payment_method FROM orders WHERE id = $1 LIMIT 1`, [refund.order_id]);
+    if (isCodPaymentMethod(orderMethodRes.rows[0]?.payment_method)) {
+      return this.mapRow(refund);
+    }
+
     const intentRes = await pool.query(
       `SELECT id, active_provider FROM payment_intents WHERE order_id = $1 ORDER BY created_at DESC LIMIT 1`,
       [refund.order_id]
     );
     const provider = this.getProvider(intentRes.rows[0]?.active_provider);
+    if (!provider.getCapabilities().supportsRefunds) {
+      return this.mapRow(refund);
+    }
 
     let providerRefundId = refund.provider_refund_id;
     let providerStatus: 'COMPLETED' | 'FAILED' | 'PROCESSING' = 'PROCESSING';
@@ -907,6 +965,200 @@ export class RefundService {
   }
 
   /**
+   * Confirms real manual bank/UPI/cash-hub disbursement for a PENDING/PROCESSING COD refund
+   * using a unique UTR/bank reference. Clears COA 2090 (or expenses via 5030 if standalone)
+   * and credits Bank Operating Account 1020 only once real transfer proof is recorded.
+   */
+  public async confirmManualCodRefundDisbursement(params: {
+    refundId: string;
+    utrNumber: string;
+    channel?: 'BANK_TRANSFER' | 'IMPS' | 'NEFT' | 'UPI_MANUAL' | 'CASH_HUB' | string;
+    notes?: string;
+    disbursedByUserId: string;
+    clientOverride?: pg.PoolClient;
+  }): Promise<{ refund: RefundRecord; isDuplicate: boolean }> {
+    const cleanUtr = typeof params.utrNumber === 'string' ? params.utrNumber.trim() : '';
+    if (cleanUtr.length < 6 || cleanUtr.length > 80 || !/^[A-Za-z0-9_\-\/]+$/.test(cleanUtr)) {
+      throw new Error('INVALID_UTR_NUMBER: Manual UTR / bank reference must be 6-80 alphanumeric, dash, slash, or underscore characters.');
+    }
+
+    const allowedChannels = new Set(['BANK_TRANSFER', 'IMPS', 'NEFT', 'UPI_MANUAL', 'CASH_HUB']);
+    const normalizedChannel = (params.channel || 'BANK_TRANSFER').trim().toUpperCase();
+    if (!allowedChannels.has(normalizedChannel)) {
+      throw new Error(`INVALID_DISBURSEMENT_CHANNEL: Unsupported manual disbursement channel '${normalizedChannel}'.`);
+    }
+
+    const execute = async (client: pg.PoolClient): Promise<{ refund: RefundRecord; isDuplicate: boolean }> => {
+      const refRes = await client.query(`SELECT * FROM refunds WHERE id = $1 FOR UPDATE`, [params.refundId]);
+      if (refRes.rows.length === 0) {
+        throw new Error(`REFUND_NOT_FOUND: Refund '${params.refundId}' does not exist.`);
+      }
+      const refund = refRes.rows[0];
+
+      const orderRes = await client.query(
+        `SELECT id, total_amount, payment_method, payment_status FROM orders WHERE id = $1 FOR UPDATE`,
+        [refund.order_id]
+      );
+      if (orderRes.rows.length === 0) {
+        throw new Error(`ORDER_NOT_FOUND: Order '${refund.order_id}' does not exist.`);
+      }
+      const order = orderRes.rows[0];
+
+      if (!isCodPaymentMethod(order.payment_method)) {
+        throw new Error(`NOT_COD_ORDER: Manual COD UTR confirmation applies only to COD orders.`);
+      }
+
+      if (refund.status === 'COMPLETED') {
+        if ((refund.manual_utr_number || refund.provider_refund_id) === cleanUtr) {
+          return { refund: this.mapRow(refund), isDuplicate: true };
+        }
+        throw new Error(`REFUND_ALREADY_DISBURSED: Refund '${refund.refund_number}' was already completed with UTR '${refund.manual_utr_number || refund.provider_refund_id}'.`);
+      }
+
+      if (!['REQUESTED', 'PENDING', 'PROCESSING', 'REQUIRES_REVIEW'].includes(refund.status)) {
+        throw new Error(`INVALID_REFUND_STATE: Cannot manually disburse refund in '${refund.status}' status.`);
+      }
+
+      const dupUtrRes = await client.query(
+        `SELECT id, refund_number FROM refunds WHERE manual_utr_number = $1 AND id <> $2 LIMIT 1`,
+        [cleanUtr, refund.id]
+      );
+      if (dupUtrRes.rows.length > 0) {
+        throw new Error(`DUPLICATE_UTR_NUMBER: UTR '${cleanUtr}' is already bound to refund '${dupUtrRes.rows[0].refund_number}'.`);
+      }
+
+      const refundAmt = Number(roundCurrency(refund.amount));
+      const gl2090Res = await client.query(
+        `SELECT
+           COALESCE(SUM(CASE WHEN entry_side = 'CREDIT' THEN amount ELSE 0 END), 0) AS credits,
+           COALESCE(SUM(CASE WHEN entry_side = 'DEBIT' THEN amount ELSE 0 END), 0) AS debits
+         FROM general_ledger_entries
+         WHERE order_id = $1 AND account_code = '2090'`,
+        [refund.order_id]
+      );
+      const pendingPayable2090Bn = subtract(
+        toDecimal(gl2090Res.rows[0]?.credits || 0),
+        toDecimal(gl2090Res.rows[0]?.debits || 0)
+      );
+      const debitAccountCode: '2090' | '5030' = pendingPayable2090Bn.gte(toDecimal(refundAmt).minus('0.01'))
+        ? '2090'
+        : '5030';
+
+      await ledgerService.recordManualCodRefundDisbursement({
+        refundId: refund.id,
+        refundNumber: refund.refund_number,
+        orderId: refund.order_id,
+        amount: refundAmt,
+        utrNumber: cleanUtr,
+        channel: normalizedChannel,
+        debitAccountCode,
+        client,
+      });
+
+      const disbursedByUuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(params.disbursedByUserId)
+        ? params.disbursedByUserId
+        : null;
+
+      const updRes = await client.query(
+        `UPDATE refunds
+         SET status = 'COMPLETED',
+             provider_refund_id = $1,
+             manual_utr_number = $1,
+             manual_disbursement_channel = $2,
+             disbursed_by = $3,
+             disbursement_notes = $4,
+             processed_at = NOW(),
+             next_retry_at = NULL,
+             recovery_lease_id = NULL,
+             recovery_lease_expires_at = NULL,
+             version = version + 1,
+             updated_at = NOW()
+         WHERE id = $5
+         RETURNING *`,
+        [cleanUtr, normalizedChannel, disbursedByUuid, params.notes || null, refund.id]
+      );
+
+      let collectedCeiling = Number(roundCurrency(order.total_amount));
+      try {
+        const ccRes = await client.query(
+          `SELECT collected_amount FROM cod_collections WHERE order_id = $1 AND status <> 'REVERSED' LIMIT 1`,
+          [refund.order_id]
+        );
+        if (ccRes.rows.length > 0 && Number(ccRes.rows[0].collected_amount) > 0) {
+          collectedCeiling = Math.min(collectedCeiling, Number(roundCurrency(ccRes.rows[0].collected_amount)));
+        }
+      } catch {
+        // Fallback to order total if cod_collections absent
+      }
+
+      const isFullyRefunded = await this.synchronizeCumulativeRefundStatus(
+        client,
+        refund.order_id,
+        collectedCeiling
+      );
+
+      await this.recordRefundTransaction(client, {
+        orderId: refund.order_id,
+        refundId: refund.id,
+        status: 'SUCCEEDED',
+        amount: refundAmt,
+        providerId: 'MANUAL_COD_BANK_TRANSFER',
+        externalReference: cleanUtr,
+        idempotencyKey: `cod_disb_${refund.id}_${cleanUtr}`,
+      });
+
+      await outboxService.stageEvent(client, {
+        eventType: 'RefundCompleted',
+        aggregateType: 'REFUND',
+        aggregateId: refund.id,
+        payload: {
+          refundId: refund.id,
+          orderId: refund.order_id,
+          amount: refundAmt,
+          utrNumber: cleanUtr,
+          channel: normalizedChannel,
+          debitAccountCode,
+          isFull: isFullyRefunded,
+        },
+      });
+
+      paymentLogger.increment('refundCompleted');
+      paymentLogger.log('info', 'MANUAL_COD_REFUND_DISBURSED', {
+        orderId: refund.order_id,
+        refundId: refund.id,
+        providerId: 'MANUAL_COD_BANK_TRANSFER',
+      }, { amount: refundAmt, channel: normalizedChannel, debitAccountCode, isFullyRefunded });
+
+      const mapped = this.mapRow(updRes.rows[0]);
+      bloomFilterService.add('refunds', mapped.id);
+      return { refund: mapped, isDuplicate: false };
+    };
+
+    const result = params.clientOverride ? await execute(params.clientOverride) : await transaction(execute);
+
+    try {
+      await recordAuditEvent({
+        actorId: params.disbursedByUserId,
+        actorType: 'ADMIN',
+        action: 'MANUAL_COD_REFUND_DISBURSED',
+        entityType: 'REFUND',
+        entityId: result.refund.id,
+        newState: {
+          refundNumber: result.refund.refundNumber,
+          orderId: result.refund.orderId,
+          amount: result.refund.amount,
+          utrNumber: cleanUtr,
+          channel: normalizedChannel,
+        },
+      });
+    } catch {
+      // Audit logging fallback is non-blocking
+    }
+
+    return result;
+  }
+
+  /**
    * Fetch all refunds for an order
    */
   public async getRefundsForOrder(orderId: string): Promise<RefundRecord[]> {
@@ -934,6 +1186,10 @@ export class RefundService {
       refundType: r.refund_type,
       status: r.status,
       providerRefundId: r.provider_refund_id || undefined,
+      manualUtrNumber: r.manual_utr_number || undefined,
+      manualDisbursementChannel: r.manual_disbursement_channel || undefined,
+      disbursedBy: r.disbursed_by || undefined,
+      disbursementNotes: r.disbursement_notes || undefined,
       idempotencyKey: r.idempotency_key || undefined,
       createdBy: r.created_by || undefined,
       processedAt: r.processed_at ? new Date(r.processed_at).toISOString() : undefined,

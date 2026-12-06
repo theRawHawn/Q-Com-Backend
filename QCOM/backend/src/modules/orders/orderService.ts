@@ -41,14 +41,16 @@ export class OrderService {
    */
   public async createOrder(input: CreateOrderInput): Promise<{ order: OrderRecord; pricingSnapshot: any }> {
     const isCodOnlyMode = (process.env.COD_ONLY_MODE ?? String(env.COD_ONLY_MODE)) === 'true';
-    const effectivePaymentMethod = input.paymentMethod || (isCodOnlyMode ? 'Pay on Delivery' : 'Instant UPI');
-    if (isCodOnlyMode && !isCodPaymentMethod(effectivePaymentMethod)) {
+    const rawPaymentMethod = input.paymentMethod || (isCodOnlyMode ? 'Pay on Delivery' : 'Instant UPI');
+    const isCodInput = isCodPaymentMethod(rawPaymentMethod);
+    if (isCodOnlyMode && !isCodInput) {
       throw new PricingEngineError(
         'ONLINE_PAYMENT_DISABLED_COD_ONLY',
-        `Online payment method '${effectivePaymentMethod}' is disabled while COD_ONLY_MODE=true. Select Cash/Pay on Delivery.`,
+        `Online payment method '${rawPaymentMethod}' is disabled while COD_ONLY_MODE=true. Select Cash/Pay on Delivery.`,
         503
       );
     }
+    const effectivePaymentMethod = isCodInput ? 'Pay on Delivery' : rawPaymentMethod;
 
     const pool = getPool();
     const deliveryDest = input.deliveryLocation || input.deliveryAddress || input.jobSite;

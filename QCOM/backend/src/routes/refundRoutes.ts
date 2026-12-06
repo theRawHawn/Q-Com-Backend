@@ -223,6 +223,115 @@ refundRouter.post(
 );
 
 /**
+ * POST /api/v1/admin/refunds/:refundId/confirm-cod-disbursement
+ * Records manual bank/UPI/cash-hub UTR proof for a PENDING COD refund,
+ * settles COA 2090 -> Bank 1020, and marks refund COMPLETED.
+ */
+refundRouter.post(
+  '/admin/refunds/:refundId/confirm-cod-disbursement',
+  authenticate,
+  requireRole(['SUPER_ADMIN', 'FINANCE_ADMIN']),
+  adminSensitiveRateLimiter,
+  async (req: Request, res: Response): Promise<void> => {
+    const pool = getPool();
+    const { refundId } = req.params;
+    const { utrNumber, channel, notes } = req.body || {};
+    const rawKey = req.headers['idempotency-key'] as string | undefined;
+    const cleanKey = rawKey && typeof rawKey === 'string' ? rawKey.trim().slice(0, 120) : undefined;
+
+    if (!utrNumber || typeof utrNumber !== 'string') {
+      res.status(400).json({
+        success: false,
+        error: 'MISSING_UTR_NUMBER',
+        message: 'utrNumber is required to confirm manual COD refund disbursement.',
+      });
+      return;
+    }
+
+    if (cleanKey) {
+      try {
+        const fingerprint = computeCanonicalFingerprint({
+          actorId: req.auth!.userId,
+          refundId,
+          utrNumber: utrNumber.trim(),
+          channel: channel || 'BANK_TRANSFER',
+        });
+        const claim = await idempotencyService.claimKey({
+          pool,
+          idempotencyKey: cleanKey,
+          actorId: req.auth!.userId,
+          operationType: 'ADMIN_COD_REFUND_DISBURSE',
+          endpoint: req.originalUrl,
+          requestFingerprint: fingerprint,
+        });
+        if (!claim.claimed) {
+          if (claim.status === 'UNAUTHORIZED') {
+            res.status(403).json({ success: false, error: 'UNAUTHORIZED_IDEMPOTENCY_KEY_ACCESS', message: claim.authError });
+            return;
+          }
+          if (claim.status === 'SCOPE_MISMATCH') {
+            res.status(422).json({ success: false, error: 'IDEMPOTENCY_SCOPE_MISMATCH', message: claim.scopeError });
+            return;
+          }
+          if (claim.status === 'MISMATCH') {
+            res.status(422).json({ success: false, error: 'IDEMPOTENCY_PAYLOAD_MISMATCH', message: claim.mismatchError });
+            return;
+          }
+          if (claim.status === 'COMPLETED') {
+            res.status(claim.statusCode).json(claim.responseBody);
+            return;
+          }
+          res.status(409).json({ success: false, error: 'DISBURSEMENT_IN_PROGRESS', message: claim.conflictError });
+          return;
+        }
+      } catch (err: any) {
+        if (isDatabaseUnavailable(err)) {
+          res.status(503).json({ success: false, error: 'DATABASE_UNAVAILABLE', message: 'Database temporarily unavailable.' });
+          return;
+        }
+        throw err;
+      }
+    }
+
+    try {
+      const result = await refundService.confirmManualCodRefundDisbursement({
+        refundId,
+        utrNumber,
+        channel,
+        notes,
+        disbursedByUserId: req.auth!.userId,
+      });
+
+      const body = {
+        success: true,
+        message: 'Manual COD refund disbursement confirmed with UTR reference.',
+        refund: result.refund,
+        isDuplicate: result.isDuplicate,
+      };
+      if (cleanKey) {
+        await idempotencyService.markCompleted(pool, cleanKey, 200, body).catch(() => {});
+      }
+      res.status(200).json(body);
+    } catch (err: any) {
+      if (cleanKey) {
+        await idempotencyService.markFailed(pool, cleanKey).catch(() => {});
+      }
+      if (isDatabaseUnavailable(err)) {
+        res.status(503).json({ success: false, error: 'DATABASE_UNAVAILABLE', message: 'Database temporarily unavailable.' });
+        return;
+      }
+      const msg = String(err.message || '');
+      const errorCode = msg.split(':')[0]?.trim() || 'COD_DISBURSEMENT_FAILED';
+      const status =
+        msg.includes('NOT_FOUND') ? 404 :
+        msg.includes('DUPLICATE_UTR_NUMBER') || msg.includes('REFUND_ALREADY_DISBURSED') || msg.includes('INVALID_REFUND_STATE') ? 409 :
+        400;
+      res.status(status).json({ success: false, error: errorCode, message: msg });
+    }
+  }
+);
+
+/**
  * GET /api/v1/resilience/bloom-metrics
  */
 refundRouter.get(
