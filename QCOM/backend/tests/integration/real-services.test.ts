@@ -4887,13 +4887,13 @@ async function runSprint16_7RealPostgresCodPilotChecks(ctx: {
   ).rows[0].id as string;
 
   await freshPool.query(
-    `UPDATE merchants SET status = 'ACTIVE', is_online = TRUE, is_paused = FALSE, pause_reason = NULL, service_radius_meters = 2000000 WHERE id = $1`,
+    `UPDATE merchants SET status = 'ACTIVE', is_online = TRUE, is_paused = FALSE, pause_reason = NULL, service_radius_meters = 50000 WHERE id = $1`,
     [merchantId]
   );
 
   const actor = { actorId: custId, actorRole: 'SUPER_ADMIN', ipAddress: '127.0.0.1' };
   const s167City = await geoAdminService.createCity(
-    { code: 'PG16-S167-CITY', name: 'PG16 S167 COD Pilot City', state: 'Karnataka', stateCode: '29', status: 'ACTIVE', maxDeliveryDistanceMeters: 2000000 },
+    { code: 'PG16-S167-CITY', name: 'PG16 S167 COD Pilot City', state: 'Karnataka', stateCode: '29', status: 'ACTIVE', maxDeliveryDistanceMeters: 50000 },
     actor
   );
   const s167Zone = await geoAdminService.createZone(
@@ -4905,6 +4905,7 @@ async function runSprint16_7RealPostgresCodPilotChecks(ctx: {
   const adminRoleRow = (await freshPool.query(`SELECT id FROM roles WHERE code = 'SUPER_ADMIN' LIMIT 1`)).rows[0];
   const opsRoleRow = (await freshPool.query(`SELECT id FROM roles WHERE code = 'OPERATIONS' LIMIT 1`)).rows[0];
   const finRoleRow = (await freshPool.query(`SELECT id FROM roles WHERE code = 'FINANCE_ADMIN' LIMIT 1`)).rows[0];
+  const riderRoleRow = (await freshPool.query(`SELECT id FROM roles WHERE code = 'RIDER' LIMIT 1`)).rows[0];
 
   const makeUserWithSession = async (phone: string, email: string, name: string, roleId: string, roleCode: string) => {
     const uid = crypto.randomUUID();
@@ -4927,6 +4928,26 @@ async function runSprint16_7RealPostgresCodPilotChecks(ctx: {
   const superAdmin = await makeUserWithSession(`+9191${randDigits()}`, `s167_sa_${Date.now()}@qcom.local`, 'PG16 S167 Admin', adminRoleRow.id, 'SUPER_ADMIN');
   const opsAdmin = await makeUserWithSession(`+9192${randDigits()}`, `s167_ops_${Date.now()}@qcom.local`, 'PG16 S167 Ops', opsRoleRow.id, 'OPERATIONS');
   const finAdmin = await makeUserWithSession(`+9193${randDigits()}`, `s167_fin_${Date.now()}@qcom.local`, 'PG16 S167 Finance', finRoleRow.id, 'FINANCE_ADMIN');
+  const riderPhone = `+9194${randDigits()}`;
+  const riderActor = await makeUserWithSession(riderPhone, `s167_rdr_${Date.now()}@qcom.local`, 'PG16 S167 Pilot Rider', riderRoleRow.id, 'RIDER');
+  const riderUserId = riderActor.uid;
+  const riderToken = riderActor.token;
+  const riderId = crypto.randomUUID();
+  await freshPool.query(
+    `INSERT INTO riders (
+       id, user_id, rider_code, name, phone, vehicle_type, status, kyc_status,
+       latitude, longitude, payload_capacity_kg, rating,
+       wallet_balance, floating_cash_balance, floating_cash_limit,
+       cod_restricted, cod_restriction_reason, active_cod_dispute_count, is_payout_held
+     ) VALUES (
+       $1, $2, $3, 'PG16 S167 Pilot Rider', $4, 'motorcycle', 'AVAILABLE', 'VERIFIED',
+       12.925, 77.705, 20.00, 4.90,
+       1000.00, 0.00, 50000.00,
+       FALSE, NULL, 0, FALSE
+     )`,
+    [riderId, riderUserId, `RDR-S167-${Date.now().toString().slice(-6)}`, riderPhone]
+  );
+
   const custSessId = (
     await freshPool.query(
       `INSERT INTO auth_sessions (user_id, token_version, status, expires_at) VALUES ($1, 1, 'ACTIVE', NOW() + INTERVAL '2 hours') RETURNING id`,
@@ -4934,25 +4955,6 @@ async function runSprint16_7RealPostgresCodPilotChecks(ctx: {
     )
   ).rows[0].id as string;
   const custToken = signAccessToken({ sub: custId, session_id: custSessId, token_version: 1, roles: ['CUSTOMER'] }, sharedJwtSecret);
-
-  const riderRow = (await freshPool.query(`SELECT id, user_id FROM riders WHERE phone = '+91-9812345678' LIMIT 1`)).rows[0];
-  const riderId = riderRow.id as string;
-  const riderUserId = riderRow.user_id as string;
-  await freshPool.query(
-    `UPDATE riders
-     SET status = 'AVAILABLE', floating_cash_balance = 0.00, floating_cash_limit = 50000.00,
-         cod_restricted = FALSE, cod_restriction_reason = NULL, active_cod_dispute_count = 0,
-         wallet_balance = 1000.00, updated_at = NOW()
-     WHERE id = $1`,
-    [riderId]
-  );
-  const riderSessId = (
-    await freshPool.query(
-      `INSERT INTO auth_sessions (user_id, token_version, status, expires_at) VALUES ($1, 1, 'ACTIVE', NOW() + INTERVAL '2 hours') RETURNING id`,
-      [riderUserId]
-    )
-  ).rows[0].id as string;
-  const riderToken = signAccessToken({ sub: riderUserId, session_id: riderSessId, token_version: 1, roles: ['RIDER'] }, sharedJwtSecret);
 
   const w1 = await spawnCodOnlyWorker();
   const w2 = await spawnCodOnlyWorker();
@@ -4996,11 +4998,11 @@ async function runSprint16_7RealPostgresCodPilotChecks(ctx: {
         name: 'PG16 Inventory Race Area',
         status: 'ACTIVE',
         maxConcurrentOrders: 100,
-        boundary: { type: 'Polygon', coordinates: [[[78.100, 13.100], [78.110, 13.100], [78.110, 13.110], [78.100, 13.110], [78.100, 13.100]]] },
+        boundary: { type: 'Polygon', coordinates: [[[77.700, 12.920], [77.710, 12.920], [77.710, 12.930], [77.700, 12.930], [77.700, 12.920]]] },
       },
       actor
     );
-    await geoAdminService.assignStoreToDeliveryArea({ deliveryAreaId: invArea.deliveryArea.id, merchantId, priorityRank: 1, maxDeliveryDistanceMeters: 2000000 }, actor);
+    await geoAdminService.assignStoreToDeliveryArea({ deliveryAreaId: invArea.deliveryArea.id, merchantId, priorityRank: 1, maxDeliveryDistanceMeters: 50000 }, actor);
 
     const onlineRej = await reqJson(
       w1.baseUrl,
@@ -5012,7 +5014,7 @@ async function runSprint16_7RealPostgresCodPilotChecks(ctx: {
         items: [{ productId: prodId, quantity: 1 }],
         paymentMethod: 'Instant UPI',
         placeOfSupplyStateCode: '29',
-        deliveryLocation: { address: 'Online Rejected PG16', latitude: 13.105, longitude: 78.105 },
+        deliveryLocation: { address: 'Online Rejected PG16', latitude: 12.925, longitude: 77.705 },
       },
       { 'Idempotency-Key': `pg16_s167_upi_${Date.now()}` }
     );
@@ -5036,7 +5038,7 @@ async function runSprint16_7RealPostgresCodPilotChecks(ctx: {
             items: [{ productId: prodId, quantity: 1 }],
             paymentMethod: 'cash_on_delivery',
             placeOfSupplyStateCode: '29',
-            deliveryLocation: { address: `Inv Race ${idx}`, latitude: 13.105, longitude: 78.105 },
+            deliveryLocation: { address: `Inv Race ${idx}`, latitude: 12.925, longitude: 77.705 },
           },
           { 'Idempotency-Key': `pg16_s167_inv50_${idx}_${Date.now()}` }
         )
@@ -5062,11 +5064,11 @@ async function runSprint16_7RealPostgresCodPilotChecks(ctx: {
         name: 'PG16 Cap20 Race Area',
         status: 'ACTIVE',
         maxConcurrentOrders: 20,
-        boundary: { type: 'Polygon', coordinates: [[[78.200, 13.200], [78.210, 13.200], [78.210, 13.210], [78.200, 13.210], [78.200, 13.200]]] },
+        boundary: { type: 'Polygon', coordinates: [[[77.720, 12.920], [77.730, 12.920], [77.730, 12.930], [77.720, 12.930], [77.720, 12.920]]] },
       },
       actor
     );
-    await geoAdminService.assignStoreToDeliveryArea({ deliveryAreaId: capArea.deliveryArea.id, merchantId, priorityRank: 1, maxDeliveryDistanceMeters: 2000000 }, actor);
+    await geoAdminService.assignStoreToDeliveryArea({ deliveryAreaId: capArea.deliveryArea.id, merchantId, priorityRank: 1, maxDeliveryDistanceMeters: 50000 }, actor);
 
     const capLatencies: number[] = [];
     const capStart = performance.now();
@@ -5083,7 +5085,7 @@ async function runSprint16_7RealPostgresCodPilotChecks(ctx: {
             items: [{ productId: prodId, quantity: 1 }],
             paymentMethod: 'cash_on_delivery',
             placeOfSupplyStateCode: '29',
-            deliveryLocation: { address: `Cap Race ${idx}`, latitude: 13.205, longitude: 78.205 },
+            deliveryLocation: { address: `Cap Race ${idx}`, latitude: 12.925, longitude: 77.725 },
           },
           { 'Idempotency-Key': `pg16_s167_cap100_${idx}_${Date.now()}` }
         );
@@ -5109,12 +5111,12 @@ async function runSprint16_7RealPostgresCodPilotChecks(ctx: {
         name: 'PG16 Emergency Suspension Race',
         status: 'ACTIVE',
         maxConcurrentOrders: 50,
-        boundary: { type: 'Polygon', coordinates: [[[78.300, 13.300], [78.310, 13.300], [78.310, 13.310], [78.300, 13.310], [78.300, 13.300]]] },
+        boundary: { type: 'Polygon', coordinates: [[[77.740, 12.920], [77.750, 12.920], [77.750, 12.930], [77.740, 12.930], [77.740, 12.920]]] },
       },
       actor
     );
-    await geoAdminService.assignStoreToDeliveryArea({ deliveryAreaId: suspArea.deliveryArea.id, merchantId, priorityRank: 1, maxDeliveryDistanceMeters: 2000000 }, actor);
-    await reqJson(w1.baseUrl, 'POST', '/api/v1/serviceability/check', custToken, { latitude: 13.305, longitude: 78.305 });
+    await geoAdminService.assignStoreToDeliveryArea({ deliveryAreaId: suspArea.deliveryArea.id, merchantId, priorityRank: 1, maxDeliveryDistanceMeters: 50000 }, actor);
+    await reqJson(w1.baseUrl, 'POST', '/api/v1/serviceability/check', custToken, { latitude: 12.925, longitude: 77.745 });
     const [suspAction] = await Promise.all([
       reqJson(w2.baseUrl, 'POST', `/api/v1/admin/geo/delivery-areas/${suspArea.deliveryArea.id}/status`, superAdmin.token, {
         status: 'SUSPENDED',
@@ -5131,7 +5133,7 @@ async function runSprint16_7RealPostgresCodPilotChecks(ctx: {
             items: [{ productId: prodId, quantity: 1 }],
             paymentMethod: 'cash_on_delivery',
             placeOfSupplyStateCode: '29',
-            deliveryLocation: { address: `Susp Race ${idx}`, latitude: 13.305, longitude: 78.305 },
+            deliveryLocation: { address: `Susp Race ${idx}`, latitude: 12.925, longitude: 77.745 },
           },
           { 'Idempotency-Key': `pg16_s167_susp_${idx}_${Date.now()}` }
         )
@@ -5148,7 +5150,7 @@ async function runSprint16_7RealPostgresCodPilotChecks(ctx: {
         items: [{ productId: prodId, quantity: 1 }],
         paymentMethod: 'cash_on_delivery',
         placeOfSupplyStateCode: '29',
-        deliveryLocation: { address: 'Guaranteed post-suspend block', latitude: 13.305, longitude: 78.305 },
+        deliveryLocation: { address: 'Guaranteed post-suspend block', latitude: 12.925, longitude: 77.745 },
       },
       { 'Idempotency-Key': `pg16_s167_postsusp_${Date.now()}` }
     );
@@ -5160,8 +5162,8 @@ async function runSprint16_7RealPostgresCodPilotChecks(ctx: {
     const e2eOtp = String((await freshPool.query(`SELECT delivery_otp FROM orders WHERE id = $1`, [e2eOrderId])).rows[0].delivery_otp);
     const tripId = crypto.randomUUID();
     await freshPool.query(
-      `INSERT INTO delivery_trips (id, order_id, trip_type, rider_id, status, base_fare, distance_fare, surge_fare, total_rider_payout, cod_due_amount)
-       VALUES ($1, $2, 'FORWARD', $3, 'PICKED_UP', 30.00, 15.00, 0.00, 45.00, $4)`,
+      `INSERT INTO delivery_trips (id, order_id, trip_type, rider_id, status, base_fare, distance_fare, surge_fare, total_rider_payout, cod_due_amount, accepted_at, picked_up_at)
+       VALUES ($1, $2, 'FORWARD', $3, 'PICKED_UP', 30.00, 15.00, 0.00, 45.00, $4, NOW(), NOW())`,
       [tripId, e2eOrderId, riderId, e2eTotal]
     );
     await freshPool.query(`UPDATE orders SET status = 'out_for_delivery' WHERE id = $1`, [e2eOrderId]);
@@ -5244,7 +5246,7 @@ async function runSprint16_7RealPostgresCodPilotChecks(ctx: {
 
     // 6. Redis unavailable fail-closed check on cached serviceability & rate limiter awareness
     await redisModule.closeRedis();
-    const svcWithoutRedis = await serviceabilityService.checkServiceability({ latitude: 13.105, longitude: 78.105 });
+    const svcWithoutRedis = await serviceabilityService.checkServiceability({ latitude: 12.925, longitude: 77.705 });
     assert.equal(svcWithoutRedis.serviceable, true, 'Serviceability must fall back atomically to PG16 when Redis is closed');
     await waitForRealRedis(redisModule);
 
